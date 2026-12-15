@@ -4,6 +4,8 @@ RepMultiThreads is a source plugin for native C++ replication over IP. Unreal's 
 
 The runtime depends only on Unreal modules, including the engine's bundled `OnlineSubsystemUtils` for `UIpNetDriver`, and the platform socket libraries. The original `Ts` names are retained for C++ compatibility. There is no scripting runtime, external game module, custom engine patch or separate router application to install.
 
+**Native actor replication runs once per second on the dedicated worker driver.** `UGameNetDriver::ServerReplicateActors` lets the first pass run immediately and schedules subsequent passes on a one-second clock. This affects all stock actor channels using that driver, including initial spawns, relevancy, movement and ordinary lifetime properties. A channel may take up to another native pass to appear. Use the plugin macros for higher-frequency gameplay data. Connection flushing, game-thread property comparison, callback delivery and the replication worker clocks remain independent of this limit. Native RPCs can still send outside the periodic actor scan.
+
 ## Install
 
 1. Copy `RepMultiThreads.uplugin` and `Source` to `<Project>/Plugins/RepMultiThreads/`. Enable `RepMultiThreads` in the project. The descriptor enables the bundled IP driver dependency.
@@ -76,13 +78,13 @@ For RPCs, declare a reflected network function such as `UFUNCTION(NetMulticast, 
 On Windows, use a UE 5.8 installation with C++ build tools and an empty or new project directory. From the repository root, run the following commands in PowerShell.
 
 ```powershell
-.\Tests\Run.ps1 -EngineRoot D:\UE_5.8 -ProjectDir C:\Temp\RmtHost -Shipping
-.\Tests\Run.ps1 -EngineRoot D:\UE_5.8 -ProjectDir C:\Temp\RmtHost -Stage Network -IPv6
+.\Tests\Run.ps1 -EngineRoot D:\UE_5.8 -ProjectDir C:\Temp\RmtHost -ClientCount 20 -Shipping
+.\Tests\Run.ps1 -EngineRoot D:\UE_5.8 -ProjectDir C:\Temp\RmtHost -Stage Network -ClientCount 20 -IPv6
 ```
 
-The first command creates a minimal project from [Tests/Host](Tests/Host), copies the plugin, compiles the Development Editor target with unity builds disabled and builds the optional Win64 Shipping game target. It runs the `RepMultiThreads.` automation suite, then starts one dedicated server and **five independent clients** on IPv4 loopback. The second command reuses that build for IPv6. Use a fresh directory to test source changes. `-Stage Automation` and `-Stage Network` rerun an existing build. Use `-ClientCount` to run with 2–12 clients. Five or more exercise all four property workers with at least one shared worker.
+The first command creates a minimal project from [Tests/Host](Tests/Host), copies the plugin, compiles the Development Editor target with unity builds disabled and builds the optional Win64 Shipping game target. It runs the `RepMultiThreads.` automation suite, then starts one dedicated server and **20 independent clients** on IPv4 loopback. The second command reuses that build for IPv6. Use a fresh directory to test source changes. `-Stage Automation` and `-Stage Network` rerun an existing build. Both runners accept `-ClientCount` from 2 through 20 and default to five. The server URL sets `MaxPlayers` for that session only.
 
-Each client owns one probe actor and observes every other probe. The initial snapshot and five updates produce 150 actor checks across five clients. A round advances only after the server validates all five session identities, owner stamps and checksums. The final multicast triggers a second check of the last state and notification counts.
+Each client owns one probe actor and observes every other probe. The initial snapshot and five updates produce 2,400 actor checks across 20 clients. A round advances only after the server validates every client's session identity, owner stamp and checksum. The final multicast triggers a second check of the last state and notification counts.
 
 - Actor fields cover change detection, explicit pushes, 64-bit values, Unicode and empty strings, owner-only, skip-owner and never-replicated data. The game instance separately checks one global value and one private value per client.
 - RPC checks cover reliable client reports, directed replies, full and skip-owner multicasts, a parameterless finish call and an unreliable multicast pulse. The pulse check assumes lossless loopback. Unreliable delivery is not guaranteed on a lossy network.
@@ -94,13 +96,13 @@ The runtime test uses `UnrealEditor.exe -server` and `-game` with the null rende
 
 ## Compare stock Unreal replication with the plugin
 
-See the [UE 5.8.4 Win64 comparison](Tests/Results/UE58-Win64.md) for the five-client results, the frequency limiter checks and the 300-actor failures.
+See the [20-client comparison](Tests/Results/UE58-Win64-20Clients.md) and the [earlier five-client results](Tests/Results/UE58-Win64.md). The earlier build ran native actor replication every server frame in both modes.
 
-Build a fresh Win64 test host with the sources from this revision. The benchmark uses the same headless Development Editor binary and map for every run, with one dedicated server and five independent clients.
+Build a fresh Win64 test host with the sources from this revision. The benchmark uses the same headless Development Editor binary and map for every run. Each load must have at least one actor per client.
 
 ```powershell
 .\Tests\Run.ps1 -Stage Build -EngineRoot D:\UE_5.8 -ProjectDir C:\Temp\RmtBench
-.\Tests\Benchmark.ps1 -ProjectDir C:\Temp\RmtBench -Modes WorkersTick,Native,Workers -Pairs 2 -Loads '20,100' -Hz 10 -Seconds 10
+.\Tests\Benchmark.ps1 -ProjectDir C:\Temp\RmtBench -ClientCount 20 -Modes Workers,Native,WorkersTick -Pairs 2 -Loads '20,100,300' -Hz 10 -Seconds 10
 $Results = Get-ChildItem C:\Temp\RmtBench\Saved\Benchmarks -Directory | Sort-Object Name -Descending | Select-Object -First 1
 python .\Tests\SummarizeBenchmark.py $Results.FullName
 ```
@@ -108,16 +110,16 @@ python .\Tests\SummarizeBenchmark.py $Results.FullName
 | Mode | Actor properties and reliable RPCs | Server scheduling |
 | --- | --- | --- |
 | Native | Stock `UIpNetDriver`, `DOREPLIFETIME` and Unreal RPCs, Iris off | 30 Hz server |
-| Workers | RepMultiThreads macros, eight workers | Default 100 ms pending interval |
-| WorkersTick | Same plugin and macros | `tsrep.MaxTsPendingTickRate=0` permits a pass each server tick |
+| Workers | RepMultiThreads macros, eight workers | 1 Hz native actor pass, default 100 ms pending interval |
+| WorkersTick | Same plugin and macros | 1 Hz native actor pass, `tsrep.MaxTsPendingTickRate=0` permits worker processing each server tick |
 
-The scheduling override applies only to the selected benchmark processes. No changes to the project defaults are required. The native run asserts the actual driver and the absence of active replication workers. The plugin runs also check the worker count. The benchmark disables plugin profiling, caps clients at 60 FPS, and records actual server FPS, per-connection network speed, and background CPU activity.
+The pending interval override applies only to the selected benchmark processes. The benchmark verifies the driver and worker count, records native actor passes using Unreal's replication frame counter during each flush, and cross-checks the plugin driver's own count. The stock IP driver must make one pass per server frame. The worker driver must average 0.8–1.2 native passes/s in a ten-second measurement. The benchmark disables plugin profiling, caps clients at 60 FPS, and records actual server FPS, per-connection network speed, and background CPU activity.
 
 For a separate check of how the property frequency limiter affects intermediate updates, run the same benchmark with `-Modes Workers -DisableFrequencyLimit`. This leaves the pending interval at 100 ms and applies `tsrep.IsReplicationFrequencyLimitationEnabled=0` to the benchmark processes.
 
 For every load, the server prepares always-relevant actors in batches of eight per tick. Each client verifies its owned actor and the initial state of the whole set before a two-second warm-up. Every update changes three 32-bit integers and one 64-bit timestamp per actor. The server also multicasts one reliable message per group of up to 20 actors. Each client validates the payload and returns a reliable echo through its own actor. The server keeps sending at the requested rate independently of those replies. The clients check all final field values and the benchmark requires every reliable message and echo.
 
-For a separate stress test, use `-Loads '20,100,300'`. Add `-SetupBatch 4095` to create each increment in a single tick. At 300 actors we observed a worker endpoint retirement under sustained traffic, and reliable sequence gaps during burst setup. A failed run stays in its timestamped directory and the summarizer rejects it. Each run uses fresh processes, with reversed mode ordering on even passes.
+The 300-actor phase tests sustained load with all 20 clients connected. To stress initial channel creation separately, add `-SetupBatch 4095` to create each increment in a single tick. Each run starts fresh processes. Even passes reverse the order of modes. The summarizer rejects failed or incomplete runs and leaves the original logs in place.
 
 Read `report.md`, `runs.csv` and `summary.csv` together. Compare the fraction of distinct timestamp updates seen by clients before interpreting lower CPU or bandwidth as a performance gain. A client can receive the final state while intermediate changes coalesce. Server world time includes network flush time, so the two timings overlap. Rates cover the timed window. Latency includes delivery and callback scheduling, including any final drain. The shared Windows performance counter is suitable for this same-machine test only.
 

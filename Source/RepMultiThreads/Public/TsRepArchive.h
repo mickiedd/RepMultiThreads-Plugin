@@ -271,7 +271,7 @@ struct REPMULTITHREADS_API FChangeListData
 		check(Index >= 0 && Index < PendingChange.Num());
 		if (PendingChange[Index])
 		{
-			// Set refreshes the change timestamp and clears PendingChange for this property.
+			// Resume the original change without restarting its wait.
 			Set(Index, true);
 		}
 	}
@@ -290,7 +290,9 @@ struct REPMULTITHREADS_API FChangeListData
 	void Set(int32 Index, bool bInChanged)
 	{
 		check(Index >= 0 && Index < Changed.Num());
-		if (!Changed[Index] && bInChanged)
+		// Only a clean property starts a new wait. Updates to a deferred value
+		// must retain its age so continuous writes cannot postpone it forever.
+		if (bInChanged && !Changed[Index] && !PendingChange[Index])
 		{
 			ChangedTimeList[Index] = FPlatformTime::Seconds();
 		}

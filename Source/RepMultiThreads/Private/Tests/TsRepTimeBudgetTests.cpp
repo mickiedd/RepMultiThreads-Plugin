@@ -38,6 +38,35 @@ bool FTsRepTimeBudget_CapAndRemainder::RunTest(const FString&)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FTsRepTimeBudget_InterleavedRecipients,
+	"RepMultiThreads.TimeBudget.InterleavedRecipients",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FTsRepTimeBudget_InterleavedRecipients::RunTest(const FString&)
+{
+	const auto Allocation = TsRepTimeBudget::CalculateSharedFairAllocation(0.025f, 0.0, 20, 0.010f);
+	TsRepTimeBudget::FPlayerWorkBudget First{Allocation.AssignedSeconds};
+	TsRepTimeBudget::FPlayerWorkBudget Other{Allocation.AssignedSeconds};
+	constexpr double Deadline = 0.025;
+	First.Charge(0.0, 0.0001);
+	Other.Charge(0.0001, 0.0015);
+	TestTrue(TEXT("Other recipients do not consume the first player's 1.25 ms slice"),
+		FMath::IsNearlyEqual(First.SliceSeconds(0.0015, Deadline), 0.00115, 1.e-8));
+	TestTrue(TEXT("An exhausted peer cannot borrow a fresh slice"), Other.SliceSeconds(0.0015, Deadline) <= 0.0);
+	First.Charge(0.0015, 0.0019);
+	TestTrue(TEXT("Work accumulates across object visits"),
+		FMath::IsNearlyEqual(First.SliceSeconds(0.003, Deadline), 0.00075, 1.e-8));
+	TestTrue(TEXT("Shared mode cannot overspend the remainder"),
+		FMath::IsNearlyEqual(First.SliceSeconds(0.0249, Deadline), 0.0001, 1.e-8));
+	TestTrue(TEXT("The overall deadline ends shared work"), First.SliceSeconds(0.026, Deadline) <= 0.0);
+	TestTrue(TEXT("Fixed mode has no global deadline"),
+		FMath::IsNearlyEqual(First.SliceSeconds(0.026, TNumericLimits<double>::Max()), 0.00075, 1.e-8));
+	First.Charge(0.026, 0.0269);
+	TestTrue(TEXT("The per-player cap still ends fixed mode work"),
+		First.SliceSeconds(0.027, TNumericLimits<double>::Max()) <= 0.0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FTsRepTimeBudget_InvalidInputs,
 	"RepMultiThreads.TimeBudget.InvalidInputs",
 	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)

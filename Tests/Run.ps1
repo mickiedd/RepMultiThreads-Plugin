@@ -5,7 +5,7 @@ param(
     [ValidateSet('All', 'Build', 'Automation', 'Network')] [string] $Stage = 'All',
     [ValidateRange(1024, 55535)] [int] $Port = 18771,
     [ValidateRange(1024, 65535)] [int] $RouterPort = 18772,
-    [ValidateRange(2, 12)] [int] $ClientCount = 5,
+    [ValidateRange(2, 20)] [int] $ClientCount = 5,
     [switch] $IPv6,
     [switch] $Shipping,
     [int] $TimeoutSeconds = 600
@@ -40,6 +40,7 @@ $Evidence = Join-Path $ProjectDir ('Saved\Verification\' + (Get-Date -Format 'yy
 New-Item -ItemType Directory -Path $Evidence -Force | Out-Null
 Write-Host "Logs $Evidence"
 $StopFile = Join-Path $Evidence 'stop.flag'
+$ServerStopFile = Join-Path $Evidence 'server-stop.flag'
 # Multiple editor processes share this host. Avoid concurrent writes to the same AutoSDK log
 # and waiting on unrelated UBT jobs after the targets have already been built.
 $Common = "-Multiprocess -nullrhi -nosound -unattended -nopause -nosplash -NoCrashDialog -NoLiveCoding -NoShaderCompile -NoLogTimes -TsRepRouterPort=$RouterPort"
@@ -99,20 +100,29 @@ if ($Stage -in 'All','Network') {
         throw "Timed out waiting for $Pattern in $($Peer.Log)"
     }
     try {
-        $Server = Start-RmtProcess 'server' ("/Engine/Maps/Entry -server -port=$Port -multihome=$BindAddress" + $Flag)
+        $Server = Start-RmtProcess 'server' ("/Engine/Maps/Entry?MaxPlayers=$ClientCount -server -port=$Port -multihome=$BindAddress" + $Flag.Replace($StopFile, $ServerStopFile))
         $Peers += $Server
         Wait-RmtMarker $Server 'RMT_SMOKE_SERVER_READY workers=8'
         Wait-RmtMarker $Server "TsRep\.PrimaryListenReady listen_family=$Family"
+        # Leave CPU time for the dedicated server when many headless clients share the host.
+        $ClientFlags = if ($ClientCount -gt 5) { ' -corelimit=4 -ini:Engine:[SystemSettings]:t.MaxFPS=30' } else { '' }
         foreach ($Index in 1..$ClientCount) {
-            $Peers += Start-RmtProcess "client$Index" ("$ConnectURL -game" + $Flag)
+            if ($ClientCount -gt 5 -and $Index -gt 1) { Start-Sleep -Milliseconds 350 }
+            $Peers += Start-RmtProcess "client$Index" ("$ConnectURL -game" + $Flag + $ClientFlags)
         }
         $Clients = $Peers[1..$ClientCount]
         foreach ($Client in $Clients) { Wait-RmtMarker $Client 'RMT_SMOKE_CLIENT_PASS rounds=6\b' }
         Wait-RmtMarker $Server "RMT_SMOKE_SERVER_PASS clients=$ClientCount rounds=6\b"
     } finally {
         New-Item -ItemType File -Path $StopFile -Force | Out-Null
-        foreach ($Peer in $Peers) {
-            if (!$Peer.Process.WaitForExit(15000)) {
+        $ExitBy = [DateTime]::UtcNow.AddSeconds(60)
+        foreach ($Peer in ($Peers | Sort-Object { $_.Name -eq 'server' })) {
+            if ($Peer.Name -eq 'server') {
+                New-Item -ItemType File -Path $ServerStopFile -Force | Out-Null
+                $ExitBy = [DateTime]::UtcNow.AddSeconds(15)
+            }
+            $Remaining = [math]::Max(0, [int]($ExitBy - [DateTime]::UtcNow).TotalMilliseconds)
+            if (!$Peer.Process.WaitForExit($Remaining)) {
                 $Peer.Process.Kill()
                 $Peer.Process.WaitForExit()
             }

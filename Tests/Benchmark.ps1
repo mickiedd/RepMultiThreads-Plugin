@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)] [string] $ProjectDir,
     [string] $EngineRoot = 'D:\UE_5.8',
     [string[]] $Modes = @('Native', 'Workers', 'WorkersTick'),
+    [ValidateRange(2, 20)] [int] $ClientCount = 5,
     [ValidateRange(1, 1000)] [int] $Pairs = 2,
     [ValidateRange(1, 3600)] [int] $Seconds = 10,
     [string[]] $Loads = '20,100',
@@ -24,7 +25,7 @@ if ($Hz -gt 30 -or ($Seconds + 2)*$Hz -gt 4095 -or $LoadList.Split(',').Count*$R
     throw 'Use up to 30 Hz, 4095 updates including two seconds of warmup, and 127 phases.'
 }
 foreach ($Scale in $LoadList.Split(',')) {
-    if ([int]$Scale -lt 5 -or [int]$Scale -gt 4095) { throw 'Use 5 to 4095 actors per stage.' }
+    if ([int]$Scale -lt $ClientCount -or [int]$Scale -gt 4095) { throw "Use $ClientCount to 4095 actors per stage." }
 }
 if ($RouterPort -in $Port, ($Port + 10000)) { throw 'Router, primary and secondary ports must differ.' }
 $Drivers = @{
@@ -53,7 +54,8 @@ $Processors = Get-CimInstance -ClassName Win32_Processor
     Engine = $EngineRoot
     Modes = $Order
     Pairs = $Pairs
-    Clients = 5
+    Clients = $ClientCount
+    WorkerNativeHz = 1
     Seconds = $Seconds
     Loads = $LoadList
     Hz = $Hz
@@ -66,7 +68,7 @@ $Processors = Get-CimInstance -ClassName Win32_Processor
 # The engine requires the section name on each individual config override.
 $Common = @(
     '-Multiprocess -nullrhi -nosound -unattended -nopause -nosplash -NoCrashDialog -NoLiveCoding -NoShaderCompile -NoLogTimes'
-    "-TsRepRouterPort=$RouterPort -RmtBenchmark -RmtClientCount=5 -RmtBenchSeed=$Seed -RmtSetupBatch=$SetupBatch"
+    "-TsRepRouterPort=$RouterPort -RmtBenchmark -RmtClientCount=$ClientCount -RmtBenchSeed=$Seed -RmtSetupBatch=$SetupBatch"
     "-RmtBenchSeconds=$Seconds -RmtBenchLoads=$LoadList -RmtBenchHz=$Hz -RmtBenchRepeats=$Repeats"
     '-ini:Engine:[SystemSettings]:tsrep.IsTsRepThreadStatEnabled=0'
     '-ini:Engine:[/Script/OnlineSubsystemUtils.IpNetDriver]:NetServerMaxTickRate=30'
@@ -155,10 +157,12 @@ function Invoke-RmtBenchmark([string] $Mode, [int] $Pair) {
     $Clock = [Diagnostics.Stopwatch]::StartNew()
     Save-RmtBackgroundActivity
     try {
-        $Peers += Start-RmtBenchPeer 'server' "/Engine/Maps/Entry?game=/Script/RmtHost.RmtBenchGameMode -server -port=$Port -multihome=127.0.0.1"
+        $Peers += Start-RmtBenchPeer 'server' "/Engine/Maps/Entry?game=/Script/RmtHost.RmtBenchGameMode?MaxPlayers=$ClientCount -server -port=$Port -multihome=127.0.0.1"
         Wait-RmtBenchSignal 'ready'
-        foreach ($Index in 1..5) {
-            $Peers += Start-RmtBenchPeer "client$Index" "127.0.0.1:$Port -game -RmtClientIndex=$Index"
+        $ClientFlags = if ($ClientCount -gt 5) { ' -corelimit=4' } else { '' }
+        foreach ($Index in 1..$ClientCount) {
+            if ($ClientCount -gt 5 -and $Index -gt 1) { Start-Sleep -Milliseconds 350 }
+            $Peers += Start-RmtBenchPeer "client$Index" "127.0.0.1:$Port -game -RmtClientIndex=$Index$ClientFlags"
         }
         Wait-RmtBenchSignal 'pass'
         Save-RmtBackgroundActivity
@@ -166,7 +170,7 @@ function Invoke-RmtBenchmark([string] $Mode, [int] $Pair) {
         try {
             [IO.File]::WriteAllText((Join-Path $RunDir 'stop.flag'), '')
         } finally {
-            $Deadline = $Clock.ElapsedMilliseconds + 30000
+            $Deadline = $Clock.ElapsedMilliseconds + 60000
             foreach ($Peer in ($Peers | Sort-Object { $_.Name -eq 'server' })) {
                 if ($Peer.Name -eq 'server') {
                     [IO.File]::WriteAllText((Join-Path $RunDir 'server-stop.flag'), '')

@@ -1049,8 +1049,7 @@ struct FObjCandidate
 struct FArchive5AdmittedPlayer
 {
 	PLAYER_UNIQUE_TYPE PlayerUniqueId = 0;
-	double StartSeconds = 0.0;
-	float TimeBudgetSeconds = 0.0f;
+	TsRepTimeBudget::FPlayerWorkBudget WorkBudget;
 	int32 WorkerUniqueId = -1;
 };
 
@@ -7838,12 +7837,19 @@ void FTsRepRunnable::ServerTickTsRepArchive()
 			// Player not ready or removed, skip.
 			continue;
 		}
-		Archive5AdmittedPlayers.Add(FArchive5AdmittedPlayer {
+		FArchive5AdmittedPlayer& Admitted = Archive5AdmittedPlayers.Add_GetRef(FArchive5AdmittedPlayer {
 			PlayerUniqueId,
-			TimeSecondsLoopStart,
-			TimeBudget,
+			{TimeBudget},
 			(*PlayerData)->UniqueId
 		});
+		ON_SCOPE_EXIT
+		{
+			// Include the initial per-player pass, even on an early continue.
+			if (IsTriggerEnabled(ERepFun_RPCs))
+			{
+				Admitted.WorkBudget.Charge(TimeSecondsLoopStart, FPlatformTime::Seconds());
+			}
+		};
 		// DeNetGUID.
 		if (IsTriggerEnabled(ERepFun_UniversalTravel))
 		{
@@ -8139,6 +8145,11 @@ void FTsRepRunnable::ServerTickTsRepArchive()
 	if (IsTriggerEnabled(ERepFun_RPCs))
 	{
 		SCOPE_CYCLE_COUNTER(STAT_TsRepThread_ServerTickArchive5)
+		// Keep the global wall-clock deadline in shared mode. Fixed slices
+		// remain independent per connection.
+		const double OverallDeadline = GTimeBudgetMode == 1
+			? OverallLoopStart + FMath::Max(0.0f, GTimeSecondsConsumeOverall)
+			: TNumericLimits<double>::Max();
 		const int32 Archive5ProfileMode = GArchive5ProfileMode;
 #if STATS
 		const bool bCollectArchive5Diagnostics =
@@ -8292,11 +8303,15 @@ void FTsRepRunnable::ServerTickTsRepArchive()
 				FTsRepNetGUID* ClientNetGUID = bHasNetGUIDRecords
 					? FTsRep::Instance().ClientTsRepNetGUID()
 					: nullptr;
-				for (const FArchive5AdmittedPlayer& PlayerContext : Archive5AdmittedPlayers)
+				for (FArchive5AdmittedPlayer& PlayerContext : Archive5AdmittedPlayers)
 				{
 					const PLAYER_UNIQUE_TYPE PlayerUniqueId = PlayerContext.PlayerUniqueId;
-					const double TimeSecondsLoopStart = PlayerContext.StartSeconds;
-					const float TimeBudget = PlayerContext.TimeBudgetSeconds;
+					const double TimeSecondsLoopStart = FPlatformTime::Seconds();
+					const double TimeBudget = PlayerContext.WorkBudget.SliceSeconds(TimeSecondsLoopStart, OverallDeadline);
+					ON_SCOPE_EXIT
+					{
+						PlayerContext.WorkBudget.Charge(TimeSecondsLoopStart, FPlatformTime::Seconds());
+					};
 					int32 ObjRPCIterationCounter = 0;
 					if (bCollectArchive5Diagnostics)
 					{
@@ -9033,6 +9048,12 @@ int32 FTsRepRunnable::ServerSend(const uint64 ToPlayerUniqueId, const bool bHasR
 	return BunchesSent;
 }
 
+bool FTsRepRunnable::HasQueuedClientSends()
+{
+	return IsRunningDedicatedServer() && IsTriggerEnabled(ERepFun_SocketSending) &&
+		IsTriggerEnabled(ERepFun_Connections) && PendingToSentDataList.Num() != 0;
+}
+
 void FTsRepRunnable::ServerTickSendingData()
 {
 	IS_TS_REP_THREAD()
@@ -9300,7 +9321,7 @@ void FTsRepRunnable::ServerTickSendingData()
 			const PLAYER_UNIQUE_TYPE PlayerId = It->Key;
 			const uint16 MissingRawDataPacketID = It->Value.MissingRawDataPacketID;
 			auto Deferred = It->Value;
-			Deferred.Cursor.Begin(FTsRep::Instance().GetPacketId(PlayerId), MissingRawDataPacketID);
+			check(Deferred.Cursor.Started);
             // Divided recovery may already have spent this player's shared lookup allowance.
             // Keep an entirely unattempted request queued until a later tick.
             const int32 PeerWorkRemaining = MaxRecoveryPeerWork - RecoveryPeerWork.FindOrAdd(PlayerId);
@@ -9309,8 +9330,8 @@ void FTsRepRunnable::ServerTickSendingData()
 			int32 RawResentThisDrain = 0;
 
 			UE_LOG(LogTsRepThread, Warning,
-				TEXT("[Reliability][Server] DEFERRED EXECUTE: resending for Player=%llu MissingID=%d ServerCurrentID=%d"),
-				PlayerId, MissingRawDataPacketID, FTsRep::Instance().GetPacketId(PlayerId));
+				TEXT("[Reliability][Server] DEFERRED EXECUTE: resending for Player=%llu MissingID=%d ReportEnd=%d Next=%d"),
+				PlayerId, MissingRawDataPacketID, Deferred.Cursor.End, Deferred.Cursor.Next);
 
 			SIZE_T OutRawDataSize = 0;
 			int32 OutRetryCount = 0;
@@ -9318,43 +9339,32 @@ void FTsRepRunnable::ServerTickSendingData()
 			uint32 OutWireSchemaGeneration = 0;
 			EServerRawDataType RawDataType = EServerRawDataType::DataType_None;
 			TArray<uint16> MissingPacketIDs_FailedFetching;
-						const uint32 MissingPacketCount = Deferred.Cursor.Total;
-						// Apply the session policy before materializing any resend IDs. A large
-						// backlog must terminate even when this drain currently has no work
-						// allowance left to generate a resend prefix.
-						if (TsRepClientFlowControl::ShouldKickForRawGap(GKickOnLargeRawPacketGap, MissingPacketCount, GLargePacketGapThreshold))
-						{
-							if (ShouldKickObservedLargeRawGap(PlayerId, static_cast<int32>(MissingPacketCount)))
-							{
-								FPlayerMissingPacketStats& Stats = PlayerMissingPacketStatsMap.FindOrAdd(PlayerId);
-								++Stats.MissingEventCount;
-								KickClientForLargeRawGap(PlayerId, static_cast<int32>(MissingPacketCount), MissingRawDataPacketID);
-								continue;
-							}
-						}
-						else
-						{
-							ClearLargeRawGapObservation(PlayerId);
-						}
-						TArray<uint16> MissingPacketIDs = GenerateMissingPacketIds(Deferred.Cursor.End, Deferred.Cursor.Next,
-							FMath::Min(PeerWorkRemaining, RecoveryWorkRemaining));
+			const uint32 MissingPacketCount = Deferred.Cursor.Total;
+			// Only fresh reports can advance or clear the no-progress streak. A
+			// continuation rechecks the original bounded range without changing it.
+			if (TsRepClientFlowControl::ShouldKickForRawGap(GKickOnLargeRawPacketGap, MissingPacketCount, GLargePacketGapThreshold) &&
+				ShouldKickObservedLargeRawGap(PlayerId, static_cast<int32>(MissingPacketCount)))
+			{
+				FPlayerMissingPacketStats& Stats = PlayerMissingPacketStatsMap.FindOrAdd(PlayerId);
+				++Stats.MissingEventCount;
+				KickClientForLargeRawGap(PlayerId, static_cast<int32>(MissingPacketCount), MissingRawDataPacketID);
+				continue;
+			}
+			TArray<uint16> MissingPacketIDs = GenerateMissingPacketIds(Deferred.Cursor.End, Deferred.Cursor.Next,
+				FMath::Min(PeerWorkRemaining, RecoveryWorkRemaining));
 			UE_LOG(LogTsRepThread, Warning,
-				TEXT("[Reliability][Server] Generated %d missing PacketIDs to resend for Player=%llu (MissingStart=%d, ServerCurrent=%d)"),
-				MissingPacketIDs.Num(), PlayerId, MissingRawDataPacketID, FTsRep::Instance().GetPacketId(PlayerId));
+				TEXT("[Reliability][Server] Generated %d missing PacketIDs to resend for Player=%llu (MissingStart=%d, ReportEnd=%d)"),
+				MissingPacketIDs.Num(), PlayerId, Deferred.Cursor.Next, Deferred.Cursor.End);
 			if (MissingPacketIDs.Num() == 0)
 			{
 				UE_LOG(LogTsRepThread, Log,
-					TEXT("[Reliability][Server] DEFERRED EXECUTE: no missing packets (MissingStart=%d > ServerCurrent=%d) for Player=%llu - skipping"),
-					MissingRawDataPacketID, FTsRep::Instance().GetPacketId(PlayerId), PlayerId);
+					TEXT("[Reliability][Server] DEFERRED EXECUTE: no missing packets (MissingStart=%d, ReportEnd=%d) for Player=%llu - skipping"),
+					Deferred.Cursor.Next, Deferred.Cursor.End, PlayerId);
 				continue;
 			}
 
-						// Re-validate the count limit at execute time. The pre-check in
-						// HandleRawDataPacketIDMissingCheck only applies to the request that
-			// originally seeded this entry; if a later request rewrote MissingID
-			// to a smaller value (see DeferredRawResendMap update path), the
-			// generated range here may be larger than what was ever validated.
-						if (MissingPacketCount > static_cast<uint32>(FMath::Max(0, GRawDataMissingCountLimitation)))
+			// The configured limit may have changed since admission.
+			if (MissingPacketCount > static_cast<uint32>(FMath::Max(0, GRawDataMissingCountLimitation)))
 			{
 				FPlayerMissingPacketStats& Stats = PlayerMissingPacketStatsMap.FindOrAdd(PlayerId);
 				++Stats.MissingEventCount;
@@ -9772,7 +9782,7 @@ void FTsRepRunnable::ServerTickSendingData()
 					bTransferReadyOwnership);
 			// Sort based on priority, then by ready time within the priority.
 			TsRepSendingDataPolicy::SortReadyBatch(PendingToSentToPlayerDataList);
-		int32 DataSizeCount = 0;
+		TsRepSendingDataPolicy::FMergeBudget MergeBudget;
 		int32 DataStartIndex = 0;
 		FString DebugStr;
 		TOptional<FTsRepPacketIdMirrorUpdate> LastPacketIdMirrorUpdate;
@@ -9783,13 +9793,16 @@ void FTsRepRunnable::ServerTickSendingData()
             // Replay never merges: retain the admission lease until this exact record is sent.
             const auto ReplayRecord = PendingToSentToPlayerDataList[i]->ReplayRecord;
 
-			DataSizeCount += PendingToSentToPlayerDataList[i]->DataSize;
+			const FServerSideData* CurrentItem = PendingToSentToPlayerDataList[i];
+			MergeBudget.Add(CurrentItem->DataSize, FTsRepUtils::IsReliableType(CurrentItem->RawDataType));
 
 			// Replay Client Do not Need to Merge.
 			if (GIsPacketMergingEnabled && ToPlayerUniqueId != REPLAY_CLIENT_UNIQUE_ID)
 			{
 				if (i + 1 < PendingToSentToPlayerDataList.Num() && // Next Round Exists
-					PendingToSentToPlayerDataList[i + 1]->DataSize + DataSizeCount < TS_REP_MAX_BUFFER_SIZE * 0.9 && // And Next Round not overdue.
+					MergeBudget.CanAppend(PendingToSentToPlayerDataList[i + 1]->DataSize,
+						FTsRepUtils::IsReliableType(PendingToSentToPlayerDataList[i + 1]->RawDataType),
+						TS_REP_MAX_BUFFER_SIZE) &&
 					PendingToSentToPlayerDataList[i + 1]->Priority == CurrentPriority && // And the Next Round has the same Priority.
 					PendingToSentToPlayerDataList[i + 1]->EndpointGeneration ==
 						PendingToSentToPlayerDataList[i]->EndpointGeneration &&
@@ -9804,11 +9817,16 @@ void FTsRepRunnable::ServerTickSendingData()
 
 			// Send Immediately.
 			FTsRepWriter_BunchData MergeWriter;
+			// Classify the whole carrier before assigning any raw IDs. A single
+			// oversized item uses divided reliability. Resends keep their original ID.
+			const bool bIsFullPacket = IsFullPacket(MergeBudget.WireBytes, ToPlayerUniqueId);
+			MergeBudget = {};
 #if UE_BUILD_DEVELOPMENT
 			bool bContainsObjectProperty = false;
 			bool bContainsRPC = false;
 #endif
 			bool bHasReliableBunch = false;
+			bool bHasFreshRawId = false;
             bool bHasRecoveryBunch = false;
 			const uint64 SendEndpointGeneration =
 				PendingToSentToPlayerDataList[DataStartIndex]->EndpointGeneration;
@@ -9856,7 +9874,6 @@ void FTsRepRunnable::ServerTickSendingData()
 				}
 
 				uint16 BunchPacketId = 0;
-				const bool bIsFullPacket = IsFullPacket(MergeWriter.GetDataSize() + PendingData->DataSize, ToPlayerUniqueId);
 				if (PendingData->bIsResend && PendingData->OriginalPacketID > 0)
 				{
 					// A raw resend must retain its original reliability ID even when the merged
@@ -9899,6 +9916,7 @@ void FTsRepRunnable::ServerTickSendingData()
 				// Do not cache a resend again; keep the original cached data intact.
 				if (BunchPacketId > 0 && !PendingData->bIsResend)
 				{
+					bHasFreshRawId |= ToPlayerUniqueId != REPLAY_CLIENT_UNIQUE_ID;
 					if (IsTriggerEnabled(ERepFun_Connections))
 					{
 						FServerBroadcastClientsData::Get().AddCachedRawData(
@@ -9965,14 +9983,16 @@ void FTsRepRunnable::ServerTickSendingData()
 			if (MergeWriter.GetDataSize() == 0)
 			{
 				DataStartIndex = i + 1;
-				DataSizeCount = 0;
 				continue;
 			}
 
+			// Prioritize before assigning IDs. After assignment, keep the raw
+			// stream in one router FIFO so later properties cannot overtake RPCs.
+			const uint8 RoutePriority = bHasFreshRawId ? HIGH_PRIORITY : CurrentPriority;
 			const int32 BunchesSent = ServerSend(
 				ToPlayerUniqueId,
 				bHasReliableBunch,
-				bHasRecoveryBunch ? TsRepClientFlowControl::RecoveryPriority(CurrentPriority) : CurrentPriority,
+				bHasRecoveryBunch ? TsRepClientFlowControl::RecoveryPriority(RoutePriority) : RoutePriority,
 				MergeWriter.GetData(),
 				MergeWriter.GetDataSize(),
 				SendEndpointGeneration,
@@ -10015,7 +10035,6 @@ void FTsRepRunnable::ServerTickSendingData()
 			}
 			// Start with next round.
 			DataStartIndex = i + 1;
-			DataSizeCount = 0;
 		}
 		if (LastPacketIdMirrorUpdate.IsSet())
 		{

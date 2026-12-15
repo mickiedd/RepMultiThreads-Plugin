@@ -862,6 +862,7 @@ public:
 	//void ServerTickClearingRelevancy(uint64 InCurrentFrameCounter);
 	void ServerTickTsRepArchive();
 	void ServerTickSendingData();
+	bool HasQueuedClientSends();
 	void ServerTickSendingUniversalData();
 	void FlushNetLagServerDeferredQueue();
 	void ServerTickClientSockets();
@@ -1955,7 +1956,7 @@ private:
 	// the live UDP endpoint and remains unbounded here.
 	FORCEINLINE bool IsFullPacket(SIZE_T DataSize, PLAYER_UNIQUE_TYPE PlayerUniqueId) const
 	{
-		return TsRepSendingDataPolicy::FitsSingleDatagram(
+		return TsRepSendingDataPolicy::FitsRoutedDatagram(
 			DataSize,
 			TS_REP_MAX_BUFFER_SIZE,
 			PlayerUniqueId == REPLAY_CLIENT_UNIQUE_ID);

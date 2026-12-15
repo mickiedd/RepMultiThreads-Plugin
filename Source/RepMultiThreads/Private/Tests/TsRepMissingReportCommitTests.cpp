@@ -10,6 +10,10 @@
 extern float GMissingPacketDeadlockTimeoutSeconds;
 extern float GSendMissingPacketIdDeltaSeconds;
 extern int32 GLargePacketGapThreshold;
+namespace TsRepClientFlowControl
+{
+	FRecoveryCursor CaptureReportedRawGap(uint16 ServerCurrentPacketID, uint16 MissingPacketID);
+}
 
 namespace
 {
@@ -189,6 +193,70 @@ bool FTsRepMissingReportCommit_DiscontinuityDetector::RunTest(const FString&)
 	const FDiscontinuityResult AlreadySent = Detector.DetectDiscontinuities(100);
 	TestFalse(TEXT("Successfully sent historical request is not immediately duplicated"),
 		AlreadySent.bShouldRequestMissing);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FTsRepRawResend_FrozenReport,
+	"RepMultiThreads.Reliability.DeferredRawResendKeepsReportedRange",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FTsRepRawResend_FrozenReport::RunTest(const FString&)
+{
+	using namespace TsRepClientFlowControl;
+	// During a 20-client run, 330 new packets appeared between this report and
+	// the first recovery pass. The live head would have tripped the 200-ID guard.
+	auto Cursor = CaptureReportedRawGap(1515, 1441);
+	TestEqual(TEXT("Live head would give an unrelated gap"), MissingPacketCount(1845, 1441), 405u);
+	TestTrue(TEXT("The accepted report already has a bounded range"), Cursor.Started);
+	TestEqual(TEXT("Admission captures the original gap"), Cursor.Total, 75u);
+	TestFalse(TEXT("This range is below the severe-gap threshold"), ShouldKickForRawGap(true, Cursor.Total, 200));
+	uint32 Attempted = 0;
+	for (uint32 Budget : {32u, 32u, 11u})
+	{
+		// Starting a later pass cannot extend the range or restart the prefix.
+		Cursor.Begin(1845, 1441);
+		const uint32 Prefix = FMath::Min(32u, Cursor.Remaining);
+		TestEqual(TEXT("Capped recovery prefix"), Prefix, Budget);
+		for (uint32 Index = 0; Index < Prefix; ++Index)
+		{
+			TestEqual(TEXT("Attempt each ID once"), Cursor.Next, uint16(1441 + Attempted));
+			Cursor.Advance();
+			++Attempted;
+		}
+	}
+	TestEqual(TEXT("Only the original gap was attempted"), Attempted, 75u);
+	TestEqual(TEXT("No further work remains"), Cursor.Remaining, 0u);
+	auto Wrapped = CaptureReportedRawGap(2, 65533);
+	Wrapped.Begin(405, 65533);
+	TestEqual(TEXT("Report crosses the reserved-ID boundary"), Wrapped.Total, 4u);
+	Wrapped.Advance();
+	Wrapped.Advance();
+	TestEqual(TEXT("Wrap skips both reserved IDs"), Wrapped.Next, uint16(1));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FTsRepRawResend_FreshReports,
+	"RepMultiThreads.Reliability.FreshRawGapReportsRetainKickPolicy",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FTsRepRawResend_FreshReports::RunTest(const FString&)
+{
+	using namespace TsRepClientFlowControl;
+	FRawGapObservation Observation;
+	auto Observe = [&Observation](uint16 End, uint16 Missing, double Now)
+	{
+		const auto Report = CaptureReportedRawGap(End, Missing);
+		return ObserveRawGap(Observation, 42, Missing, Report.Total, Now, 2.0, 3, 200);
+	};
+	Observe(1485, 1430, 1.0);
+	const auto Progress = Observe(1515, 1441, 1.1);
+	TestTrue(TEXT("Advancing missing ID resets the streak"), Progress.bRecoveryProgress);
+	TestFalse(TEXT("Progress allows recovery"), Progress.bRepeatedNoProgress || Progress.bImmediateKick);
+	TestFalse(TEXT("Second stalled report remains recoverable"), Observe(1520, 1441, 1.2).bRepeatedNoProgress);
+	TestTrue(TEXT("Third stalled report still triggers the policy"), Observe(1530, 1441, 1.3).bRepeatedNoProgress);
+	TestTrue(TEXT("A genuinely severe fresh report triggers immediately"), Observe(1845, 1441, 4.0).bImmediateKick);
 	return true;
 }
 

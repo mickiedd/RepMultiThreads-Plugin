@@ -242,8 +242,22 @@ bool UGameNetDriver::InitBase(bool bInitAsClient, FNetworkNotify* InNotify, cons
 	return true;
 }
 
+int32 UGameNetDriver::ServerReplicateActors(float DeltaSeconds)
+{
+	// Only the dedicated worker driver throttles the stock actor scan. Keep
+	// connection flushes, ACKs and the secondary transport on their own clocks.
+	if (!IsRunningDedicatedServer() || !FTsRep::IsValid() || FTsRep::Cache().NetDriver != this)
+	{
+		return Super::ServerReplicateActors(DeltaSeconds);
+	}
+	float PassDelta = 0.f;
+	return NativeCadence.Advance(FPlatformTime::Seconds(), DeltaSeconds, PassDelta)
+		? Super::ServerReplicateActors(PassDelta) : 0;
+}
+
 void UGameNetDriver::TickFlush(float DeltaSeconds)
 {
+	const uint64 PreviousPasses = GetNativeReplicationPasses();
 	Super::TickFlush(DeltaSeconds);
 	if (!GetWorld() || FTsRep::Cache().NetDriver != this || !FTsRep::IsValid())
 	{
@@ -287,8 +301,10 @@ void UGameNetDriver::TickFlush(float DeltaSeconds)
 			Obj->TickCompare();
 		}
 	}
-	if (bServer)
+	if (bServer && GetNativeReplicationPasses() != PreviousPasses)
 	{
+		// Reconcile the channel set immediately after the native pass. Worker
+		// property comparison above and callback delivery below run every tick.
 		SyncActorChannels();
 	}
 	FTsRep::Task().Tick();

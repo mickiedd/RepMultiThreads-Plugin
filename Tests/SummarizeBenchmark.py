@@ -8,12 +8,12 @@ from pathlib import Path
 from statistics import median
 
 
-CLIENTS = 5
 CLIENT_LATENCY = "property_p50_ms property_p95_ms rpc_p50_ms rpc_p95_ms".split()
 SERVER = ("echo_p50_ms echo_p95_ms elapsed_s frames fps world_mean_ms world_p95_ms "
           "flush_mean_ms flush_p95_ms process_cpu_pct game_thread_cpu_pct "
           "primary_bytes primary_packets secondary_bytes secondary_packets "
           "process_mcycles_s game_thread_mcycles_s").split()
+NATIVE = ["native_passes", "native_hz"]
 COUNTS = "updates events stamp_offered observed rpcs echoes".split()
 MEASURES = CLIENT_LATENCY + SERVER + ["bytes", "packets", "kB_s", "packets_s"]
 
@@ -23,11 +23,13 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def read_peer(path, phases, server=False):
+def read_peer(path, phases, server=False, require_native=False):
     fields = ["echoes"] + SERVER if server else ["observed", "rpcs"] + CLIENT_LATENCY
     with path.open(encoding="utf-8-sig", newline="") as source:
         reader = csv.DictReader(source, strict=True)
         header = reader.fieldnames or []
+        if server and (require_native or any(key in header for key in NATIVE)):
+            fields += NATIVE
         missing = (set(phases[0]) | set(fields)) - set(header)
         require(not missing and len(header) == len(set(header)), f"{path} missing {missing} or duplicate headers")
         rows = list(reader)
@@ -41,7 +43,7 @@ def read_peer(path, phases, server=False):
         row = {}
         for name in fields:
             try:
-                number = float if name.endswith(("_ms", "_pct", "_s")) or name == "fps" else int
+                number = float if name.endswith(("_ms", "_pct", "_s")) or name in ("fps", "native_hz") else int
                 value = number(raw[name])
             except ValueError as error:
                 raise ValueError(f"{where} invalid {name}={raw[name]}") from error
@@ -50,7 +52,6 @@ def read_peer(path, phases, server=False):
         for name in ("echo",) if server else ("rpc", "property"):
             require(row[name + "_p50_ms"] <= row[name + "_p95_ms"], f"{where} inverted {name} percentiles")
         if server:
-            require(row["echoes"] == CLIENTS * expected["events"], f"{where} incorrect echo count")
             for key in ("elapsed_s", "frames", "fps", "primary_bytes", "primary_packets",
                         "process_mcycles_s", "game_thread_mcycles_s"):
                 require(row[key] > 0, f"{where} missing {key}")
@@ -63,16 +64,42 @@ def read_peer(path, phases, server=False):
     return result
 
 
-def read_run(folder, pair, mode, loads, hz, seconds):
+def check_native(row, mode, seconds, where):
+    passes, rate, elapsed = row["native_passes"], row["native_hz"], row["elapsed_s"]
+    # The CSV rounds rates and elapsed time independently.
+    require(abs(rate - passes / elapsed) <= 0.001,
+            f"{where} native_hz={rate} disagrees with {passes} native passes in {elapsed}s")
+    if mode == "Native":
+        require(passes == row["frames"] and abs(rate - row["fps"]) <= 0.001,
+                f"{where} native_hz={rate} inconsistent with {row['fps']} achieved FPS")
+    else:
+        # A single pass at a measurement boundary is material in short windows.
+        tolerance = max(0.2, 1 / seconds)
+        require(1 - tolerance <= rate <= 1 + tolerance,
+                f"{where} native_hz={rate} outside {1 - tolerance:g} to {1 + tolerance:g} Hz")
+
+
+def read_run(folder, pair, mode, loads, hz, seconds, client_count, require_native=False):
     require(not (folder / "fail.flag").exists(), f"{folder} contains fail.flag")
     require((folder / "pass.flag").is_file(), f"{folder} missing pass.flag")
+    names = [f"client{i}.csv" for i in range(1, client_count + 1)]
+    expected = set(names)
+    found = {p.name for p in folder.iterdir() if p.is_file() and p.stem.lower().startswith("client")
+             and p.suffix.lower() == ".csv"}
+    require(found == expected, f"{folder} expected {client_count} client CSVs, "
+            f"missing {sorted(expected - found)}, extra {sorted(found - expected)}")
     steps = hz * seconds
     phases = [dict(mode=mode, phase=i, actors=n, hz=hz, updates=steps * n, events=steps * ((n + 19) // 20))
               for i, n in enumerate(loads, 1)]
-    server = read_peer(folder / "server.csv", phases, server=True)
-    clients = [read_peer(folder / f"client{i}.csv", phases) for i in range(1, CLIENTS + 1)]
+    server = read_peer(folder / "server.csv", phases, server=True, require_native=require_native)
+    clients = [read_peer(folder / name, phases) for name in names]
     for phase, sender, peers in zip(phases, server, zip(*clients)):
-        offered = phase["updates"] * CLIENTS
+        if "native_hz" in sender:
+            check_native(sender, mode, seconds, f"{folder} phase {phase['phase']}")
+        expected_echoes = client_count * phase["events"]
+        require(sender["echoes"] == expected_echoes, f"{folder} phase {phase['phase']} expected "
+                f"{expected_echoes} echoes from {client_count} clients, found {sender['echoes']}")
+        offered = phase["updates"] * client_count
         observed = sum(peer["observed"] for peer in peers)
         total = sender["primary_bytes"] + sender["secondary_bytes"]
         packets = sender["primary_packets"] + sender["secondary_packets"]
@@ -83,18 +110,24 @@ def read_run(folder, pair, mode, loads, hz, seconds):
                    rpcs=sum(peer["rpcs"] for peer in peers), echoes=sender["echoes"],
                    **{key: median(peer[key] for peer in peers) for key in CLIENT_LATENCY},
                    **{key: sender[key] for key in SERVER},
-                   bytes=total, packets=packets, kB_s=total / (1000 * elapsed), packets_s=packets / elapsed)
+                   bytes=total, packets=packets, kB_s=total / (1000 * elapsed), packets_s=packets / elapsed,
+                   clients=client_count, native_passes=sender.get("native_passes"), native_hz=sender.get("native_hz"))
 
 
 def summarize(runs):
     groups = {}
     for row in runs:
-        groups.setdefault((row["mode"], row["actors"], row["hz"]), []).append(row)
-    for (mode, actors, hz), rows in groups.items():
+        groups.setdefault((row["mode"], row["actors"], row["hz"], row["clients"]), []).append(row)
+    for (mode, actors, hz, clients), rows in groups.items():
         row = dict(mode=mode, actors=actors, hz=hz, samples=len(rows))
         row.update({key: sum(item[key] for item in rows) for key in COUNTS})
         row["stamp_pct"] = 100 * row["observed"] / row["stamp_offered"]
         row.update({key: median(item[key] for item in rows) for key in MEASURES})
+        row["clients"] = clients
+        measured = [item for item in rows if item["native_hz"] is not None]
+        require(not measured or len(measured) == len(rows), f"{mode} {actors} actors missing native rates in some runs")
+        row["native_passes"] = sum(item["native_passes"] for item in measured) if measured else None
+        row["native_hz"] = median(item["native_hz"] for item in measured) if measured else None
         yield row
 
 
@@ -107,13 +140,15 @@ def write_csv(path, rows):
 
 
 def report(config, rows, folders):
+    clients = config["Clients"]
+    deliveries = sum(row["rpcs"] for row in rows)
     lines = [
         "# Unreal Engine 5.8 replication benchmark", "",
-        f"One headless dedicated server and five clients shared a Windows host over loopback. "
+        f"One headless dedicated server and {clients} clients shared a Windows host over loopback. "
         f"Each phase used a two-second warmup followed by {config['Seconds']} seconds at a target of "
         f"{config['Hz']} updates/s per actor. Server and client frame caps were 30 and 60 FPS.", "",
-        f"Verified all {len(folders)} scheduled runs. All five clients received every "
-        "expected reliable multicast and the server received every corresponding echo.", "",
+        f"Verified all {len(folders)} scheduled runs. Across the measured phases, all {clients} clients "
+        f"received every expected reliable multicast, totaling {deliveries:,} deliveries and {deliveries:,} server echoes.", "",
         "[System and settings](system.json) · [Individual phases](runs.csv) · [Grouped metrics](summary.csv)", "",
         "## Delivery and callback latency", "",
         "| Mode | Actors | Phases | Stamps observed | Stamp p50 / p95 ms | RPC p50 / p95 ms | Echo p95 ms |",
@@ -123,18 +158,20 @@ def report(config, rows, folders):
         lines.append(("| {mode} | {actors} | {samples} | {stamp_pct:.2f}% | {property_p50_ms:.2f} / "
                       "{property_p95_ms:.2f} | {rpc_p50_ms:.2f} / {rpc_p95_ms:.2f} | {echo_p95_ms:.2f} |").format(**row))
     lines += ["", "## Server timing and traffic", "",
-              "| Mode | Actors | FPS | World mean / p95 ms | Flush mean / p95 ms | CPU % | Game thread % | Process / game thread Mcycles/s | kB/s | Packets/s |",
-              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+              "| Mode | Actors | FPS | Native Hz | World mean / p95 ms | Flush mean / p95 ms | CPU % | Game thread % | Process / game thread Mcycles/s | kB/s | Packets/s |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for row in rows:
-        lines.append(("| {mode} | {actors} | {fps:.2f} | {world_mean_ms:.3f} / {world_p95_ms:.3f} | "
+        rate = f"{row['native_hz']:.3f}" if row["native_hz"] is not None else "—"
+        lines.append(("| {mode} | {actors} | {fps:.2f} | {rate} | {world_mean_ms:.3f} / {world_p95_ms:.3f} | "
                       "{flush_mean_ms:.3f} / {flush_p95_ms:.3f} | {process_cpu_pct:.2f} | "
                       "{game_thread_cpu_pct:.2f} | {process_mcycles_s:.2f} / {game_thread_mcycles_s:.2f} | "
-                      "{kB_s:.2f} | {packets_s:.2f} |").format(**row))
+                      "{kB_s:.2f} | {packets_s:.2f} |").format(rate=rate, **row))
     lines += [
         "", "## Method and limits", "",
         "- Native uses Unreal's IP driver. Workers and WorkersTick use eight replication workers with pending tick intervals of 0.1 s and 0 s respectively. Each mode starts fresh processes. Even pairs reverse the order.",
+        "- Native Hz measures Unreal's server actor replication passes per second. Where recorded, the audit expects one pass per frame in Native and one per second in worker modes. A dash marks older captures without these counters.",
         "- Each step updates four fields on every actor and emits one reliable multicast per group of up to 20 actors. Stamps observed counts unique property callbacks across all clients divided by offered updates across all clients. Intermediate states can coalesce.",
-        "- Latency runs from the server's step timestamp to the game-thread callback or returning echo. It includes scheduling and processing. Only observed stamps contribute. Client p50 and p95 values are medians of the five client percentiles. Echo percentiles cover all responses on the server.",
+        f"- Latency runs from the server's step timestamp to the game-thread callback or returning echo. It includes scheduling and processing. Only observed stamps contribute. Client p50 and p95 values are medians of the {clients} client percentiles. Echo percentiles cover all responses on the server.",
         "- Summary counts sum phases. Updates and events are offered per client. Observed stamps, RPCs and echoes span all clients. Timing, CPU, packet, byte and rate columns are medians of phase measurements. Percentiles are per phase, with no pooling of samples across phases.",
         "- World and flush timers can overlap. Server counters cover the measurement window. Callbacks may complete during the subsequent drain.",
         "- Windows kernel and user CPU time uses 100% per logical processor. Coarse accounting ticks can distort short bursts. QueryProcessCycleTime and QueryThreadCycleTime provide supplementary million cycles per second (Mcycles/s), which vary with CPU frequency.",
@@ -144,7 +181,7 @@ def report(config, rows, folders):
     if config.get("DisableFrequencyLimit", False):
         lines.insert(2, "**Diagnostic run.** The plugin property frequency limiter was disabled for this capture.\n")
     for folder in folders:
-        files = ["server"] + [f"client{i}" for i in range(1, CLIENTS + 1)]
+        files = ["server"] + [f"client{i}" for i in range(1, clients + 1)]
         if (folder / "activity.csv").is_file():
             files.append("activity")
         lines.append(f"- {folder.name} · " + " · ".join(f"[{name}]({folder.name}/{name}.csv)" for name in files))
@@ -154,17 +191,20 @@ def report(config, rows, folders):
 def main(root):
     cfg = json.loads((root / "system.json").read_text(encoding="utf-8-sig"))
     modes, pairs, hz, seconds = cfg["Modes"], cfg["Pairs"], cfg["Hz"], cfg["Seconds"]
-    require(cfg["Clients"] == CLIENTS and pairs > 0 and seconds > 0 and hz > 0, "Invalid benchmark settings")
+    clients = cfg["Clients"]
+    require(isinstance(clients, int) and 2 <= clients <= 20, "Clients must be an integer from 2 to 20")
+    require(pairs > 0 and seconds > 0 and hz > 0, "Invalid benchmark settings")
     require(modes and len(set(modes)) == len(modes) and set(modes) <= {"Native", "Workers", "WorkersTick"},
             "Invalid benchmark modes")
     loads = [int(value) for value in cfg["Loads"].split(",")] * cfg["Repeats"]
-    require(loads and min(loads) >= CLIENTS, "Invalid benchmark phases")
+    require(loads and min(loads) >= clients, "Each phase needs at least one actor per client")
     runs, folders = [], []
     for pair in range(1, pairs + 1):
         for mode in modes if pair % 2 else reversed(modes):
             folder = root / f"{mode}-{pair}"
             folders.append(folder)
-            runs.extend(read_run(folder, pair, mode, loads, hz, seconds))
+            runs.extend(read_run(folder, pair, mode, loads, hz, seconds, clients,
+                                 require_native=cfg.get("WorkerNativeHz") == 1))
 
     # Publish only after all expected processes, phases and counts have passed validation.
     summary = list(summarize(runs))

@@ -4,6 +4,7 @@
 #include "Engine/NetConnection.h"
 #include "Engine/NetDriver.h"
 #include "Engine/World.h"
+#include "GameNetDriver.h"
 #include "HAL/PlatformTime.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
@@ -23,6 +24,8 @@ struct FRmtBenchMetrics::FState
 		uint64 ProcessCycles = 0, ThreadCycles = 0;
 		uint64 PrimaryBytes = 0, PrimaryPackets = 0;
 		uint64 SecondaryBytes = 0, SecondaryPackets = 0;
+		bool bWorkerDriver = false;
+		uint64 WorkerNativePasses = 0;
 	};
 	FSnapshot Begin;
 	TWeakObjectPtr<UWorld> World;
@@ -30,6 +33,8 @@ struct FRmtBenchMetrics::FState
 	std::atomic<uint64> Bytes{0}, Packets{0};
 	bool bActive = false;
 	int32 Frames = 0;
+	uint32 FrameBeforeFlush = 0;
+	uint64 NativePasses = 0;
 	double WorldStart = 0, FlushStart = 0;
 	TArray<double> WorldMs, FlushMs;
 
@@ -48,6 +53,11 @@ struct FRmtBenchMetrics::FState
 		Out.PrimaryPackets = Packets.load(std::memory_order_relaxed);
 		Out.SecondaryBytes = FRmtBenchmarkCounters::GetSecondaryBytesSent();
 		Out.SecondaryPackets = FRmtBenchmarkCounters::GetSecondaryPacketsSent();
+		if (const UGameNetDriver* WorkerDriver = Cast<UGameNetDriver>(Driver))
+		{
+			Out.bWorkerDriver = true;
+			Out.WorkerNativePasses = WorkerDriver->GetNativeReplicationPasses();
+		}
 		auto Ticks = [](const FILETIME& Time) { return (uint64(Time.dwHighDateTime) << 32) | Time.dwLowDateTime; };
 		FILETIME Creation, Exit, Kernel, User;
 		if (!::GetProcessTimes(::GetCurrentProcess(), &Creation, &Exit, &Kernel, &User)) return false;
@@ -90,13 +100,24 @@ struct FRmtBenchMetrics::FState
 
 	void BeginFlush(float)
 	{
-		if (bActive) FlushStart = FPlatformTime::Seconds();
+		if (!bActive) return;
+		// UE also bumps ReplicationFrame when an RPC first opens a channel.
+		// Sample only the flush so gameplay RPCs outside it cannot add passes.
+		const UNetDriver* Driver = World.IsValid() ? World->GetNetDriver() : nullptr;
+		if (!Driver) return;
+		FrameBeforeFlush = Driver->ReplicationFrame;
+		FlushStart = FPlatformTime::Seconds();
 	}
 
 	void EndFlush()
 	{
-		if (bActive && FlushStart > 0) FlushMs.Add((FPlatformTime::Seconds() - FlushStart) * 1000.);
+		if (!bActive || FlushStart <= 0) return;
+		const double ElapsedMs = (FPlatformTime::Seconds() - FlushStart) * 1000.;
 		FlushStart = 0;
+		const UNetDriver* Driver = World.IsValid() ? World->GetNetDriver() : nullptr;
+		if (!Driver) return;
+		NativePasses += Driver->ReplicationFrame - FrameBeforeFlush;
+		FlushMs.Add(ElapsedMs);
 	}
 };
 
@@ -146,6 +167,7 @@ void FRmtBenchMetrics::Start()
 		return;
 	}
 	State->Frames = 0;
+	State->NativePasses = 0;
 	State->WorldStart = State->FlushStart = 0;
 	State->WorldMs.Reset(2048);
 	State->FlushMs.Reset(2048);
@@ -158,7 +180,7 @@ void FRmtBenchMetrics::Start()
 
 FString FRmtBenchMetrics::Header()
 {
-	return TEXT("elapsed_s,frames,fps,world_mean_ms,world_p95_ms,flush_mean_ms,flush_p95_ms,process_cpu_pct,game_thread_cpu_pct,primary_bytes,primary_packets,secondary_bytes,secondary_packets,process_mcycles_s,game_thread_mcycles_s");
+	return TEXT("elapsed_s,frames,fps,world_mean_ms,world_p95_ms,flush_mean_ms,flush_p95_ms,process_cpu_pct,game_thread_cpu_pct,primary_bytes,primary_packets,secondary_bytes,secondary_packets,process_mcycles_s,game_thread_mcycles_s,native_passes,native_hz");
 }
 
 FString FRmtBenchMetrics::Finish()
@@ -178,6 +200,18 @@ FString FRmtBenchMetrics::Finish()
 		UE_LOG(LogTemp, Error, TEXT("RMT_BENCH_FAIL Incomplete world, flush, or primary traffic measurements"));
 		return {};
 	}
+	const uint64 NativePasses = State->NativePasses;
+	const double NativeHz = NativePasses / Seconds;
+	const uint64 ExpectedPasses = End.bWorkerDriver
+		? End.WorkerNativePasses - Begin.WorkerNativePasses : uint64(State->Frames);
+	const double RateTolerance = FMath::Max(0.2, 1.0 / FMath::Max(1.0, FMath::RoundToDouble(Seconds)));
+	if (Begin.bWorkerDriver != End.bWorkerDriver || NativePasses != ExpectedPasses ||
+		(End.bWorkerDriver && FMath::Abs(NativeHz - 1.0) > RateTolerance))
+	{
+		UE_LOG(LogTemp, Error, TEXT("RMT_BENCH_FAIL Native replication workers=%d measured=%llu expected=%llu hz=%.4f frames=%d elapsed=%.6f"),
+			End.bWorkerDriver, NativePasses, ExpectedPasses, NativeHz, State->Frames, Seconds);
+		return {};
+	}
 	auto Summary = [](TArray<double>& Samples)
 	{
 		Samples.Sort();
@@ -186,11 +220,12 @@ FString FRmtBenchMetrics::Finish()
 	};
 	// Win32 FILETIME counts 100 ns units. One saturated logical CPU is 100%.
 	const double Scale = 100. / (Seconds * 10000000.);
-	return FString::Printf(TEXT("%.6f,%d,%.3f,%s,%s,%.4f,%.4f,%llu,%llu,%llu,%llu,%.3f,%.3f"),
+	return FString::Printf(TEXT("%.6f,%d,%.3f,%s,%s,%.4f,%.4f,%llu,%llu,%llu,%llu,%.3f,%.3f,%llu,%.6f"),
 		Seconds, State->Frames, State->Frames / Seconds, *Summary(State->WorldMs), *Summary(State->FlushMs),
 		(End.ProcessTime - Begin.ProcessTime) * Scale, (End.ThreadTime - Begin.ThreadTime) * Scale,
 		End.PrimaryBytes - Begin.PrimaryBytes, End.PrimaryPackets - Begin.PrimaryPackets,
 		End.SecondaryBytes - Begin.SecondaryBytes, End.SecondaryPackets - Begin.SecondaryPackets,
 		(End.ProcessCycles - Begin.ProcessCycles) / (Seconds * 1.e6),
-		(End.ThreadCycles - Begin.ThreadCycles) / (Seconds * 1.e6));
+		(End.ThreadCycles - Begin.ThreadCycles) / (Seconds * 1.e6),
+		NativePasses, NativeHz);
 }

@@ -12,6 +12,23 @@ struct FTsRepSharedBudgetAllocation
 
 namespace TsRepTimeBudget
 {
+	// A recipient can be visited once per multicast object, interleaved with
+	// other recipients. Its allowance covers only its own visits.
+	struct FPlayerWorkBudget
+	{
+		double RemainingSeconds = 0.0;
+
+		void Charge(const double Start, const double End)
+		{
+			RemainingSeconds -= FMath::Max(0.0, End - Start);
+		}
+
+		double SliceSeconds(const double Start, const double OverallDeadline) const
+		{
+			return FMath::Min(RemainingSeconds, OverallDeadline - Start);
+		}
+	};
+
 	FORCEINLINE FTsRepSharedBudgetAllocation CalculateSharedFairAllocation(
 		const float OverallBudgetSeconds,
 		const double ElapsedSeconds,

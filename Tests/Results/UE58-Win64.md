@@ -1,5 +1,7 @@
 # Five-client replication benchmarks on UE 5.8.4
 
+> Historical results from the build before the 1 Hz native actor limit. The [20-client rerun](UE58-Win64-20Clients.md) covers the updated driver, transport fixes and 300-actor regression test.
+
 **Native Unreal delivered the lowest latency and used the fewest server CPU cycles at both tested loads.** At 100 actors, running RepMultiThreads every server tick saved 0.23 ms per world tick (15%) and about 10% of game-thread cycles. The whole server process used 2.19 times as many cycles and sent 65% more data than native. At 20 actors even the world tick took longer with per-tick workers.
 
 The default plugin passed final-state and reliable RPC checks, but clients saw only 1.36% of the timestamped changes at 100 actors. Its low traffic reflects substantially fewer intermediate updates. Compare **Native** with **WorkersTick** for equal observed update counts.

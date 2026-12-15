@@ -28,6 +28,42 @@ namespace TsRepSendingDataPolicy
 				PayloadBytes <= MaxDatagramBytes - MaxLivePacketHeaderBytes);
 	}
 
+	// The router rejects a high-priority datagram exactly as large as the send
+	// buffer. Reserve that boundary for all priorities so a retry follows the
+	// same path even when promoted to a higher priority.
+	FORCEINLINE constexpr bool FitsRoutedDatagram(
+		const SIZE_T WireBytes, const SIZE_T BufferBytes, const bool bReplay)
+	{
+		return bReplay || (BufferBytes > 0 && FitsSingleDatagram(WireBytes, BufferBytes - 1, false));
+	}
+
+	// SerializeBunchHeader always writes a type and length. Reliable bunches
+	// also carry a uint16 ID, including when the divided carrier uses ID zero.
+	FORCEINLINE constexpr SIZE_T BunchHeaderBytes(const bool bReliable)
+	{
+		return sizeof(EServerRawDataType) + sizeof(uint16) + (bReliable ? sizeof(uint16) : 0);
+	}
+
+	struct FMergeBudget
+	{
+		SIZE_T PayloadBytes = 0;
+		SIZE_T WireBytes = 0;
+
+		void Add(const SIZE_T DataBytes, const bool bReliable)
+		{
+			PayloadBytes += DataBytes;
+			WireBytes += DataBytes + BunchHeaderBytes(bReliable);
+		}
+
+		bool CanAppend(const SIZE_T DataBytes, const bool bReliable, const SIZE_T BufferBytes) const
+		{
+			// Keep the existing payload cap, but never let many small bunches
+			// overflow the packet once their individual headers are written.
+			return (PayloadBytes + DataBytes) * 10 < BufferBytes * 9 &&
+				FitsRoutedDatagram(WireBytes + DataBytes + BunchHeaderBytes(bReliable), BufferBytes, false);
+		}
+	};
+
 	// Promotes one uniquely-owned pending item into a ready-to-send item.
 	//
 	// Legacy (false): returns a deep clone and leaves InOutPendingData non-null; the caller must delete

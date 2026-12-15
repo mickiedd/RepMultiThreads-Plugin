@@ -20,7 +20,7 @@ namespace RmtBench
 {
 // One world per process. Phase and update IDs are shared by both backends.
 // Each process reads the same machine's performance counter for loopback latency.
-constexpr int32 Clients = 5;
+int32 Clients = 5;
 constexpr int32 Group = 20;
 FString Mode, Dir, Csv, MetricsRow;
 TArray<int32> Loads;
@@ -91,9 +91,15 @@ void Configure(UWorld* World, bool bServer)
 	FParse::Value(Cmd, TEXT("RmtBenchSeed="), Seed);
 	FParse::Value(Cmd, TEXT("RmtSetupBatch="), SetupBatch);
 	FParse::Value(Cmd, TEXT("RmtClientIndex="), Index);
+	FParse::Value(Cmd, TEXT("RmtClientCount="), Clients);
 	FParse::Value(Cmd, TEXT("RmtBenchLoads="), Input, false);
 	TArray<FString> Tokens;
 	Input.ParseIntoArray(Tokens, TEXT(","));
+	if (Clients < 2 || Clients > 20 || (!bServer && (Index < 1 || Index > Clients)))
+	{
+		Fail(TEXT("Invalid client count or index"));
+		return;
+	}
 	if (Tokens.IsEmpty() || Repeats < 1 || Repeats * Tokens.Num() > 127 ||
 		SetupBatch <= 0 || Hz < 1 || Hz > 30 || Seconds < 1 || (Seconds + 2) * Hz > 4095)
 	{
@@ -105,7 +111,7 @@ void Configure(UWorld* World, bool bServer)
 		for (const FString& Token : Tokens)
 		{
 			const int32 Load = FCString::Atoi(*Token);
-			if (Load < Clients || Load > 4095) { Fail(TEXT("Use 5..4095 actors")); return; }
+			if (Load < Clients || Load > 4095) { Fail(TEXT("Use one or more actors per client, up to 4095 total")); return; }
 			Loads.Add(Load);
 		}
 	}
@@ -130,7 +136,7 @@ void Configure(UWorld* World, bool bServer)
 	}
 	UE_LOG(LogTemp, Display, TEXT("RMT_BENCH_CONFIG driver=%s mode=%s hz=%d steps=%d interval=%f stats=%d maxfps=%.1f workers=%d"),
 		*Actual, *Mode, Hz, Steps, Interval, Stats, GEngine->GetMaxFPS(), FTsRep::Thread().Num());
-	Deadline = FPlatformTime::Seconds() + 100;
+	Deadline = FPlatformTime::Seconds() + 180;
 	Csv = bServer ? TEXT("server.csv") : FString::Printf(TEXT("client%d.csv"), Index);
 	FString Head = TEXT("mode,phase,actors,hz,updates,events,");
 	Head += bServer ? TEXT("echoes,echo_p50_ms,echo_p95_ms,") + FRmtBenchMetrics::Header()
@@ -164,7 +170,10 @@ void SetFields(T* Actor, uint64 Value)
 	Actor->Score = ScoreOf(Actor->Status);
 	Actor->Energy = EnergyOf(Actor->Status);
 	Actor->Stamp = Value;
-	Actor->ForceNetUpdate();
+	if constexpr (std::is_same_v<T, ARmtNativeLoad>)
+	{
+		Actor->ForceNetUpdate();
+	}
 }
 
 template<class T>
@@ -263,7 +272,8 @@ ARmtWorkerLoad::ARmtWorkerLoad(const FObjectInitializer& Initializer) : Super(In
 {
 	bReplicates = true;
 	bAlwaysRelevant = true;
-	SetNetUpdateFrequency(30);
+	SetNetUpdateFrequency(1);
+	SetMinNetUpdateFrequency(1);
 }
 
 void ARmtWorkerLoad::PostActorCreated()
@@ -318,7 +328,7 @@ void ServerSetup()
 	++Phase;
 	if (!Loads.IsValidIndex(Phase - 1))
 	{
-		UE_LOG(LogTemp, Display, TEXT("RMT_BENCH_PASS %s"), *Mode);
+		UE_LOG(LogTemp, Display, TEXT("RMT_BENCH_PASS %s clients=%d"), *Mode, Clients);
 		State = EState::Finished;
 		Save(TEXT("pass.flag"), Mode);
 		return;
@@ -529,7 +539,23 @@ void ARmtBenchGameMode::BeginPlay()
 void ARmtBenchGameMode::PostLogin(APlayerController* NewPlayer)
 {
 	Super::PostLogin(NewPlayer);
+	if (RmtBench::Peers.Num() >= RmtBench::Clients)
+	{
+		RmtBench::Fail(TEXT("Unexpected extra benchmark client"));
+		return;
+	}
 	RmtBench::Peers.Add(CastChecked<ARmtBenchController>(NewPlayer));
+}
+void ARmtBenchGameMode::Logout(AController* Exiting)
+{
+	if (ARmtBenchController* Peer = Cast<ARmtBenchController>(Exiting))
+	{
+		if (RmtBench::Peers.RemoveSingle(Peer) && RmtBench::State != RmtBench::EState::Finished)
+		{
+			RmtBench::Fail(FString::Printf(TEXT("Client %d disconnected before completion"), Peer->ClientIndex));
+		}
+	}
+	Super::Logout(Exiting);
 }
 void ARmtBenchGameMode::Tick(float DeltaSeconds)
 {

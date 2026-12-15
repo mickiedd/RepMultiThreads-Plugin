@@ -133,6 +133,36 @@ bool FTsRepArchiveWorkGate_ChangeListCountIntegrity::RunTest(const FString&)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FTsRepArchiveWorkGate_DeferredChangeAge,
+	"RepMultiThreads.ArchiveWorkGate.DeferredChangeAge",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FTsRepArchiveWorkGate_DeferredChangeAge::RunTest(const FString&)
+{
+	FChangeListData State;
+	State.Add(true);
+	// A fixed timestamp distinguishes retaining the original wait from
+	// sampling the clock again, even when every transition runs in one tick.
+	constexpr double FirstChangeTime = -1.0;
+	State.ChangedTimeList[0] = FirstChangeTime;
+	for (int32 Update = 0; Update < 3; ++Update)
+	{
+		State.MoveChangedToPending(0);
+		State.Set(0, true);
+		TestEqual(TEXT("Updating a deferred value preserves its age"), State.ChangedTimeList[0], FirstChangeTime);
+		TestTrue(TEXT("The newest value is eligible for evaluation"), State.HasChanged() && !State.HasPendingChange());
+	}
+	State.MoveChangedToPending(0);
+	State.ReactivatePendingChange(0);
+	TestEqual(TEXT("Reactivation preserves the original timestamp"), State.ChangedTimeList[0], FirstChangeTime);
+	State.Set(0, false);
+	State.Set(0, true);
+	TestTrue(TEXT("The first change after clearing starts a new wait"), State.ChangedTimeList[0] > FirstChangeTime);
+	TestTrue(TEXT("Tracked counts remain accurate"), State.TrackedCountsMatchBitArraysForTest());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FTsRepArchiveWorkGate_CompactMaskModes,
 	"RepMultiThreads.ArchiveWorkGate.CompactMaskModes",
 	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)

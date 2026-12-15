@@ -6,6 +6,26 @@
 #include "TsRepNotAckedKick.h"
 #include "GameNetDriver.generated.h"
 
+// Per driver. Wall time schedules native passes, while Unreal receives the
+// simulation delta accumulated since the last pass. Never replay missed ticks.
+struct FTsRepNativeCadence
+{
+	double NextPass = 0.0;
+	double PendingDelta = 0.0;
+	uint64 Passes = 0;
+
+	bool Advance(double Now, float DeltaSeconds, float& PassDelta)
+	{
+		PendingDelta += DeltaSeconds;
+		if (Passes && Now < NextPass) return false;
+		NextPass = (!Passes || Now >= NextPass + 1.0) ? Now + 1.0 : NextPass + 1.0;
+		PassDelta = static_cast<float>(PendingDelta);
+		PendingDelta = 0.0;
+		++Passes;
+		return true;
+	}
+};
+
 /** Uses stock IP actor channels to establish identity and relevancy for the worker transport. */
 UCLASS(Transient)
 class REPMULTITHREADS_API UGameNetDriver : public UIpNetDriver, public IGameNetDriverInterface
@@ -15,6 +35,8 @@ class REPMULTITHREADS_API UGameNetDriver : public UIpNetDriver, public IGameNetD
 public:
 	virtual bool InitBase(bool bInitAsClient, FNetworkNotify* InNotify, const FURL& URL, bool bReuseAddressAndPort, FString& Error) override;
 	virtual void TickFlush(float DeltaSeconds) override;
+	virtual int32 ServerReplicateActors(float DeltaSeconds) override;
+	uint64 GetNativeReplicationPasses() const { return NativeCadence.Passes; }
 	virtual void LowLevelDestroy() override;
 	virtual void BeginDestroy() override;
 	virtual UObject* GetObject(uint64 InNetGUIDValue) const override;
@@ -47,6 +69,7 @@ private:
 	friend class FTsRepPrimarySocketSmokeTest;
 #endif
 	void DetachWorkers();
+	FTsRepNativeCadence NativeCadence;
 	void SyncActorChannels();
 	void TickReliable(ITsRepExecObject* InObj);
 	FString PrimaryMultihomeAddress;

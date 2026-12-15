@@ -5,6 +5,8 @@
 #include "TsRepSendingDataPolicy.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
+#include "TsRepProtocal.h"
+#include "TsRepRouterQueuePolicy.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FTsRepSendingDataPolicy_PromotionOwnership,
@@ -178,6 +180,83 @@ bool FTsRepSendingDataPolicy_LivePacketSizingBoundary::RunTest(const FString&)
 		TsRepSendingDataPolicy::FitsSingleDatagram(
 			MaxDatagramBytes * 2, MaxDatagramBytes, /*bReplay=*/true));
 
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FTsRepSendingDataPolicy_MergedPacketWireBudget,
+	"RepMultiThreads.SendingDataPolicy.MergedPacketWireBudget",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FTsRepSendingDataPolicy_MergedPacketWireBudget::RunTest(const FString&)
+{
+	using namespace TsRepSendingDataPolicy;
+	constexpr SIZE_T BufferBytes = 1024;
+	constexpr EServerRawDataType Reliable = EServerRawDataType::DataType_RPC_ObjNetMulticast_Reliable;
+	constexpr EServerRawDataType Unreliable = EServerRawDataType::DataType_ObjSpecify;
+	FMergeBudget Budget;
+	FTsRepWriter_BunchData Writer;
+	Writer.SerializePacketHeader(uint64(123), uint16(1), true);
+	const uint8 Payload[48] = {};
+	for (uint16 Id = 1; Id <= 19; ++Id)
+	{
+		TestTrue(TEXT("The reliable prefix fits"), Budget.CanAppend(sizeof(Payload), true, BufferBytes));
+		Budget.Add(sizeof(Payload), true);
+		Writer.SerializeBunchHeader(Reliable, uint16(sizeof(Payload)), Id);
+		Writer.CopyFrom(Payload, sizeof(Payload));
+	}
+	TestEqual(TEXT("The budget includes all reliable headers"), uint64(Budget.WireBytes), uint64(1007));
+	TestFalse(TEXT("One more reliable byte would hit the router's exclusive 1024-byte limit"),
+		Budget.CanAppend(1, true, BufferBytes));
+	TestTrue(TEXT("Two unreliable bytes fit because the header has no packet ID"),
+		Budget.CanAppend(2, false, BufferBytes));
+	Budget.Add(2, false);
+	Writer.SerializeBunchHeader(Unreliable, uint16(2));
+	Writer.CopyFrom(Payload, 2);
+	TestEqual(TEXT("Predicted bytes match the mixed packet on the wire"),
+		uint64(Budget.WireBytes + MaxLivePacketHeaderBytes), uint64(Writer.GetDataSize()));
+	TestTrue(TEXT("The router admits the 1023-byte result"),
+		TsRepRouterQueuePolicy::EvaluateClientQueueAdmission(0, 0, Writer.GetDataSize(), 0, 0, BufferBytes)
+			== TsRepRouterQueuePolicy::EClientQueueAdmission::Accepted);
+
+	FMergeBudget SmallBunches;
+	for (int32 Index = 0; Index < 92; ++Index) SmallBunches.Add(6, true);
+	TestFalse(TEXT("Header-heavy batches split even below the legacy payload cap"),
+		SmallBunches.CanAppend(6, true, BufferBytes));
+	FMergeBudget PayloadCap;
+	PayloadCap.Add(900, false);
+	TestFalse(TEXT("The existing payload cap still applies"), PayloadCap.CanAppend(22, false, BufferBytes));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FTsRepSendingDataPolicy_DividedReliableIdentity,
+	"RepMultiThreads.SendingDataPolicy.DividedReliableIdentity",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FTsRepSendingDataPolicy_DividedReliableIdentity::RunTest(const FString&)
+{
+	using namespace TsRepSendingDataPolicy;
+	constexpr uint16 DataBytes = 1008;
+	constexpr EServerRawDataType Type = EServerRawDataType::DataType_ObjSpecify_Reliable;
+	FMergeBudget Budget;
+	Budget.Add(DataBytes, true);
+	TestFalse(TEXT("The complete bunch requires divided delivery even though the data alone fits"),
+		FitsRoutedDatagram(Budget.WireBytes, 1024, false));
+	TestTrue(TEXT("Replay remains exempt"), FitsRoutedDatagram(Budget.WireBytes, 1024, true));
+	for (const uint16 OriginalId : {uint16(0), uint16(42)})
+	{
+		FTsRepWriter_BunchData Writer;
+		if (OriginalId) Writer.SerializeBunchHeader(Type, DataBytes, OriginalId);
+		else Writer.SerializeBunchHeader(Type, DataBytes);
+		FTsRepReader_BunchData Reader(Writer.GetBuffer(), Writer.GetDataSize());
+		EServerRawDataType ReadType = EServerRawDataType::DataType_None;
+		uint16 ReadBytes = 0, ReadId = 0;
+		Reader.ExtractBunchHeader(ReadType, ReadBytes, ReadId);
+		TestTrue(TEXT("Divided bunch header remains valid"), !Reader.HasReadError() && ReadType == Type);
+		TestEqual(TEXT("A new divided bunch uses zero and a resend retains its ID"), ReadId, OriginalId);
+		TestEqual(TEXT("Divided payload length is preserved"), ReadBytes, DataBytes);
+	}
 	return true;
 }
 

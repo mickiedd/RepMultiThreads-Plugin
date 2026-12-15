@@ -213,7 +213,9 @@ uint32 FTsRepRunnable::Run()
 
 		SCOPE_CYCLE_COUNTER(STAT_TsRepThread_Tick_Wait)
 
-		FPlatformProcess::Sleep(SleepTime);
+		// Keep each drain bounded, but yield only briefly while a burst still
+		// has serialized records waiting for the next turn of the Main worker.
+		FPlatformProcess::Sleep(HasQueuedClientSends() ? FMath::Min(SleepTime, 0.001) : SleepTime);
 	}
 	DoStop();
 	return 0;
@@ -418,6 +420,12 @@ void FTsRepRunnable::Tick(const float DeltaTimeSeconds)
 			ServerTickSendingUniversalData();
 			// Flush any NetLag-deferred full packets whose release time has arrived.
 			FlushNetLagServerDeferredQueue();
+		}
+		else if (HasQueuedClientSends())
+		{
+			// Other workers can enqueue records between serialization passes.
+			// Drain once per worker tick with the usual per-peer fairness and caps.
+			ServerTickSendingData();
 		}
 
 		SCOPE_CYCLE_COUNTER(STAT_TsRepThread_Tick4);

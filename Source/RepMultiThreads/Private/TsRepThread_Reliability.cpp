@@ -2263,7 +2263,18 @@ void FTsRepRunnable::ProcessMissingBunchPacketIdCheck(uint16 InDividedPacketID, 
 	}
 }
 
-// Server Side.
+// Admission and every deferred drain must use the same packet range. Traffic
+// generated while a report waits for its work budget is outside that report.
+namespace TsRepClientFlowControl
+{
+	FRecoveryCursor CaptureReportedRawGap(uint16 ServerCurrentPacketID, uint16 MissingPacketID)
+	{
+		FRecoveryCursor Report;
+		Report.Begin(ServerCurrentPacketID, MissingPacketID);
+		return Report;
+	}
+}
+
 void FTsRepRunnable::HandleRawDataPacketIDMissingCheck(FTsRepReader& TsRepReader, PLAYER_UNIQUE_TYPE OutUniquePlayerId)
 {
 	// [ReliabilityCostProfile] Time the whole handler including the guard chain and the pre-check loop.
@@ -2279,11 +2290,12 @@ void FTsRepRunnable::HandleRawDataPacketIDMissingCheck(FTsRepReader& TsRepReader
 
 	uint16 MissingRawDataPacketID;
 	TsRepReader << MissingRawDataPacketID;
-	uint16 ServerCurrentPacketID = FTsRep::Instance().GetPacketId(OutUniquePlayerId);
+	const uint16 ServerCurrentPacketID = FTsRep::Instance().GetPacketId(OutUniquePlayerId);
+	const auto Report = TsRepClientFlowControl::CaptureReportedRawGap(ServerCurrentPacketID, MissingRawDataPacketID);
 	UE_LOG(LogTsRepThread, Warning,
-		TEXT("[Reliability][Server] Received Msg_RawDataPacketIDMissingCheck from Player=%llu: MissingID=%d ServerCurrentID=%d (gap from missing=%d)"),
+		TEXT("[Reliability][Server] Received Msg_RawDataPacketIDMissingCheck from Player=%llu: MissingID=%d ServerCurrentID=%d (gap from missing=%u)"),
 		OutUniquePlayerId, MissingRawDataPacketID, ServerCurrentPacketID,
-		(ServerCurrentPacketID >= MissingRawDataPacketID) ? (ServerCurrentPacketID - MissingRawDataPacketID + 1) : 0);
+		Report.Total);
 	if (LOG_DEBUG_ENABLE_WITH_UNIQUE_PLAYER_ID(OutUniquePlayerId))
 	{
 		UE_LOG(LogTsRepThread, Warning, TEXT("%s [RawData] PacketID[%d] for Player[%llu] is Missing."),
@@ -2319,13 +2331,12 @@ void FTsRepRunnable::HandleRawDataPacketIDMissingCheck(FTsRepReader& TsRepReader
 		}
 
 		// Pre-check runs immediately: detect reset conditions before committing to a deferred resend.
-		const int32 MissingPacketCount = static_cast<int32>(TsRepClientFlowControl::MissingPacketCount(
-            FTsRep::Instance().GetPacketId(OutUniquePlayerId), MissingRawDataPacketID));
+		const int32 MissingPacketCount = static_cast<int32>(Report.Total);
         const int32 PreCheckLimit = FMath::Clamp(GMissingReportPreCheckCap, 1, 128);
 		UE_LOG(LogTsRepThread, Warning,
 			TEXT("[Reliability][Server] Generated %d missing PacketIDs to resend for Player=%llu (MissingStart=%d, ServerCurrent=%d, limit=%d)"),
 			MissingPacketCount, OutUniquePlayerId, MissingRawDataPacketID,
-			FTsRep::Instance().GetPacketId(OutUniquePlayerId), GRawDataMissingCountLimitation);
+			ServerCurrentPacketID, GRawDataMissingCountLimitation);
 		if (MissingPacketCount == 0)
 		{
 // MissingID is beyond the server's current ID, so the client has already caught up and
@@ -2333,7 +2344,7 @@ void FTsRepRunnable::HandleRawDataPacketIDMissingCheck(FTsRepReader& TsRepReader
 			ClearLargeRawGapObservation(OutUniquePlayerId);
 			UE_LOG(LogTsRepThread, Log,
 				TEXT("[Reliability][Server] No missing packets to resend for Player=%llu (MissingStart=%d > ServerCurrent=%d) - ignoring"),
-				OutUniquePlayerId, MissingRawDataPacketID, FTsRep::Instance().GetPacketId(OutUniquePlayerId));
+				OutUniquePlayerId, MissingRawDataPacketID, ServerCurrentPacketID);
 			STAT_ADDITION(NumMissingReportsIgnored, 1);
 			return;
 		}
@@ -2479,12 +2490,12 @@ void FTsRepRunnable::HandleRawDataPacketIDMissingCheck(FTsRepReader& TsRepReader
 		{
 			Deferred = {
 				EndpointGeneration, PrimarySessionToken,
-				MissingRawDataPacketID, ExecuteAt};
+				MissingRawDataPacketID, ExecuteAt, Report};
 		}
 		else if (TsRepPacketSeq::IsNewer(MissingRawDataPacketID, Deferred.MissingRawDataPacketID))
 		{
 			Deferred.MissingRawDataPacketID = MissingRawDataPacketID;
-			Deferred.Cursor = {};
+			Deferred.Cursor = Report;
 			Deferred.ExecuteAtTime = ExecuteAt;
 			UE_LOG(LogTsRepThread, Warning,
 				TEXT("[Reliability][Server] DEFERRED (updated earlier MissingID): Player=%llu MissingID=%d ExecuteIn=%.2fs"),
