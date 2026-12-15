@@ -1,4 +1,7 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "TsRepThread.h"
+#include "Engine/NetDriver.h"
 #include "TsRepWireCompat.h"
 #include "Sockets.h"
 #include "SocketSubsystem.h"

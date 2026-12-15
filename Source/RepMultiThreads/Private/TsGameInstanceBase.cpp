@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "TsGameInstanceBase.h"
 #include "TsRepThread.h"
 #include "Async/Async.h"

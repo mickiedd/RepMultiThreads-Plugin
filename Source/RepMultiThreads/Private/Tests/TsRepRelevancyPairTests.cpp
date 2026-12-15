@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // TsRepRelevancyPairTests.cpp
 // Regression coverage for the ObjPlayer relevancy hot path
 // (FTsRepUtils::IsRelevancyFor / ::IsRelevancyForCached and the FObjGUIDCacheData pair-form

@@ -1,4 +1,6 @@
-﻿#include "Misc/AutomationTest.h"
+﻿// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
+#include "Misc/AutomationTest.h"
 #include "Math/RandomStream.h"
 #include "Misc/ScopeExit.h"
 #include "HAL/IConsoleManager.h"

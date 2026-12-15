@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // Regression coverage for the client missing-packet detectors. Detecting a gap only creates a
 // send candidate; socket failure happens later, so throttling state must not be committed until
 // the caller confirms a successful ClientSendMessage.

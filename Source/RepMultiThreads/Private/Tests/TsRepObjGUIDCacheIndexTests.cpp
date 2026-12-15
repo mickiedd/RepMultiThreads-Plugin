@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // Regression coverage for FObjGUIDCacheData's forward and derived indexes.
 //
 // Run via: Automation RunTests RepMultiThreads.ObjGUIDCache

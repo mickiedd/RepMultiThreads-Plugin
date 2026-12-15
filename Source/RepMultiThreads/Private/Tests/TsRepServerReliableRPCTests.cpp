@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "TsRepReliableRpcReceiver.h"
 #include "TsRepReliableRpcTracker.h"
 #include "TsRepClientWire.h"

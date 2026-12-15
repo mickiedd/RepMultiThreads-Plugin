@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // Automation tests for bounded player ping/location delta updates.
 // Console shortcut: Automation RunTests RepMultiThreads.PlayerPingDelta
 

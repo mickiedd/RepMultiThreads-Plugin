@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #pragma once
 
 // Keep the heartbeat eviction policy independent from the router transport so it

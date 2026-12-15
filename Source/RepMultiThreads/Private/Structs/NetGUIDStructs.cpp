@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "Structs/NetGUIDStructs.h"
 
 // This Write/Read pair is the INTER-THREAD command-queue format (C_AddTsRepNetGUIDPairData, fanned

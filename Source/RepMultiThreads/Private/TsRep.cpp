@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "TsRep.h"
 #include "Async/Async.h"
 #include "TsRepClientObjectReadiness.h"
@@ -4206,22 +4208,20 @@ bool FTsRepInstance::ClientExecReceivedObjSpecificData(EServerRawDataType RawDat
 						if (bExpectedNotAcked)
 						{
 							UE_LOG(LogTsRepThread, Warning,
-								TEXT("[ObjSpecificData] CONDITION TASK GAVE UP (expected: object not acked / destroyed). PacketID[%d], ActorGUID[%llu], DataSize[%d], FromDSPort[%d].\n\t\tTry GM [ServerJsExec DumpNetGUIDEntry:%llu]."),
+								TEXT("[ObjSpecificData] Stopped waiting for an unacknowledged or destroyed object. PacketID[%d], ActorGUID[%llu], DataSize[%d], FromDSPort[%d]."),
 								InPacketID,
 								ActorGUID.ObjectId,
 								RawDataSize,
-								FromDSPort,
-								ActorGUID.ObjectId);
+								FromDSPort);
 						}
 						else
 						{
 							UE_LOG(LogTsRepThread, Error,
-								TEXT("[ObjSpecificData] ⚠️ CONDITION TASK FAILED: Object never became available (retry budget elapsed + async loading idle). PacketID[%d], ActorGUID[%llu], DataSize[%d], FromDSPort[%d].\n\t\tTry GM [ServerJsExec DumpNetGUIDEntry:%llu]."),
+								TEXT("[ObjSpecificData] Object unresolved after the retry budget expired. PacketID[%d], ActorGUID[%llu], DataSize[%d], FromDSPort[%d]. Enable tsrep.ObjSpecificDataResolveDiagEnabled for the resolution timeline."),
 								InPacketID,
 								ActorGUID.ObjectId,
 								RawDataSize,
-								FromDSPort,
-								ActorGUID.ObjectId);
+								FromDSPort);
 						}
 #endif
 						// Dump the full final resolve state so we can tell whether the object was never

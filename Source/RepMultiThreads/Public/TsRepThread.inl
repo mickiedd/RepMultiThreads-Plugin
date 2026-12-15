@@ -1,3 +1,4 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
 // Copyright Epic Games, Inc. All Rights Reserved.
 // Template function implementations for TsRepThread.h
 // This file must be included AFTER FTsRep is fully defined

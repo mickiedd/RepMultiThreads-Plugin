@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "GameNetConnection.h"
 #include "TsRepIdleAck.h"
 #include "RmtBenchmarkCounters.h"

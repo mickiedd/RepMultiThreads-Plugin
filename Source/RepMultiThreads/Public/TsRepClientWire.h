@@ -1,4 +1,6 @@
-﻿#pragma once
+﻿// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
+#pragma once
 
 #include "TsRepWireCompat.h"
 #include "TsRepReliableRpcTracker.h"

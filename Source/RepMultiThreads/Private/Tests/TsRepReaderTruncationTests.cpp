@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // Automation tests for the truncated-buffer read guard (FTsRepReader::HasReadError).
 // Console shortcut: Automation RunTests RepMultiThreads.ReaderTruncation
 //

@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // Regression coverage for NS_Object delivery when a referenced actor's NetGUID has not reached
 // the client GuidCache yet. This exercises the real FTsRepArchive wire writer/reader four times with the
 // same reliable payload: unresolved for three deliveries, then resolved on the fourth replay.
@@ -5,6 +7,7 @@
 // Console shortcut: Automation RunTests RepMultiThreads.ObjectReference
 
 #include "Misc/AutomationTest.h"
+#include "UObject/Package.h"
 #include "Engine/Texture2D.h"
 #include "TsRepArchive.h"
 

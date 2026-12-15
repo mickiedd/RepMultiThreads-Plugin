@@ -1,6 +1,9 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Misc/NetworkGuid.h"
 #include "Enums/TsRepEnums.h"
 #include "TsRepDebugStr.h"
 

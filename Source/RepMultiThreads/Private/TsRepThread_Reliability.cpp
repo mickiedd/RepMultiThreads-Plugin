@@ -1,4 +1,6 @@
-﻿#include "TsRep.h"
+﻿// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
+#include "TsRep.h"
 #include "TsRepThread.h"
 #include "RepUtils.h"
 #include "TsRepWireCompat.h"

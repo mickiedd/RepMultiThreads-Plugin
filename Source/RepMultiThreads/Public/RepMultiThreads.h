@@ -1,3 +1,4 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #pragma once
@@ -6,7 +7,9 @@
 #include "Modules/ModuleManager.h"
 #include "Containers/Ticker.h"
 
+#if !UE_BUILD_SHIPPING
 class FRepStatsWsServer;
+#endif
 class UWorld;
 
 class FRepMultiThreadsModule : public IModuleInterface
@@ -17,13 +20,12 @@ public:
 	virtual void ShutdownModule() override;
 
 private:
-/** Game-thread ticker: read NetProfileInfo_GameThread and send it to the WebSocket server. */
+#if !UE_BUILD_SHIPPING
+	/** Publish dedicated server stats to the optional local WebSocket listener. */
 	bool OnStatsTick(float DeltaTime);
+#endif
 
-	/**
-* Client-only game-thread ticker: send receiver bandwidth records to the client WebSocket server (Client RX panel).
-* Registered only on non-dedicated servers and gated by tsrep.ClientBandwidthProfile.Enable.
-	 */
+	/** Maintain the client heartbeat and ping snapshot in every build. */
 	bool OnClientStatsTick(float DeltaTime);
 
 	/**
@@ -40,16 +42,12 @@ private:
 	/** Resume the client reconnect watchdog with a fresh retry budget after map loading. */
 	void OnPostLoadMapWithWorld(UWorld* LoadedWorld);
 
-/** Built-in WebSocket stats debugger server. */
+#if !UE_BUILD_SHIPPING
 	TUniquePtr<FRepStatsWsServer> WsServer;
-
-/** Client receiver Rep Stats WebSocket server (listens on ClientPort; created only on non-dedicated servers). */
 	TUniquePtr<FRepStatsWsServer> ClientWsServer;
-
-/** Ticker handle removed during ShutdownModule. */
 	FTSTicker::FDelegateHandle StatTickerHandle;
+#endif
 
-/** Client stats ticker handle removed during ShutdownModule. */
 	FTSTicker::FDelegateHandle ClientStatTickerHandle;
 
 	/** FWorldDelegates::OnWorldCleanup handle (client-only), removed on ShutdownModule. */

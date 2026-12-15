@@ -1,4 +1,7 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "TsRep.h"
+#include "UObject/Package.h"
 #include "TsRepNetGUID.h"
 #include "Async/Async.h"
 #include "HAL/Event.h"

@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // Reordered duplicate packets must not turn an already received range into a new NAK.
 // These tests use the real packet manager and require no world, socket, or live session.
 

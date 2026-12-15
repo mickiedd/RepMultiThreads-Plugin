@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // Regression coverage for the "empty delta reported as a corrupt packet" loop.
 //
 // A change mask that selects zero properties is a well-formed payload carrying no data. It used to
@@ -13,6 +15,7 @@
 // Console shortcut: Automation RunTests RepMultiThreads.EmptyDelta
 
 #include "Misc/AutomationTest.h"
+#include "UObject/Package.h"
 #include "Engine/Texture2D.h"
 #include "TsRepArchive.h"
 

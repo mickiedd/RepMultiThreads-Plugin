@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "GameDemoNetDriver.h"
 
 #include "HAL/FileManager.h"

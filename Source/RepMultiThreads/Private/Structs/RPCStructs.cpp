@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "Structs/RPCStructs.h"
 #include "Structs/ServerSideStructs.h"
 

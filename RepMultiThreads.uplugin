@@ -5,10 +5,27 @@
     "FriendlyName": "RepMultiThreads",
     "Description": "Native multithreaded property and RPC replication over IP.",
     "Category": "Networking",
-    "CreatedBy": "Mickiezhou",
+    "CreatedBy": "Mickie Zhou",
+    "CreatedByURL": "https://github.com/mickiedd",
+    "DocsURL": "https://github.com/mickiedd/RepMultiThreads-Plugin#install",
+    "SupportURL": "https://github.com/mickiedd/RepMultiThreads-Plugin/issues",
+    "FabURL": "",
+    "EngineVersion": "5.8.0",
+    "EnabledByDefault": false,
     "CanContainContent": false,
     "Modules": [
-        { "Name": "RepMultiThreads", "Type": "Runtime", "LoadingPhase": "Default" }
+        {
+            "Name": "RepMultiThreads",
+            "Type": "Runtime",
+            "LoadingPhase": "Default",
+            "PlatformAllowList": [ "Win64" ]
+        },
+        {
+            "Name": "RepMultiThreadsEditor",
+            "Type": "Editor",
+            "LoadingPhase": "Default",
+            "PlatformAllowList": [ "Win64" ]
+        }
     ],
     "Plugins": [
         { "Name": "OnlineSubsystemUtils", "Enabled": true }

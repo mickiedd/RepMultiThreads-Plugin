@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // TsRepRelevancyBatchTests.cpp
 // Automation tests for the player/object relevancy batch (ServerSavePlayerObjRelevancy ->
 // ServerTickSavePlayerObjRelevancy).

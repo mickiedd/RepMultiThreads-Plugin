@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #pragma once
 #include "CoreMinimal.h"
 #include "TsRepRPCArchive.h"

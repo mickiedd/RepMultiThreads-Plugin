@@ -1,3 +1,4 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #pragma once

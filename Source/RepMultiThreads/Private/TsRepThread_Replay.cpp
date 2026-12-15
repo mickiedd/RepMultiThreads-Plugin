@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "TsRep.h"
 #include "TsRepThread.h"
 #include "HAL/ThreadManager.h"

@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "Tests/TsRepIPv6AcceptanceTypes.h"
 #include "Engine/World.h"
 #include "Engine/LocalPlayer.h"

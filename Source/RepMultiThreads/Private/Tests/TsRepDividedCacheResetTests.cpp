@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // Automation tests for the server-side divided-packet resend cache
 // (FServerSideClientInfo::CachedDividedPacketData).
 //

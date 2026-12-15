@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // Regression coverage for the ServerTickSendingData ownership-transfer and in-place sort policy.
 // Run with: Automation RunTests RepMultiThreads.SendingDataPolicy
 

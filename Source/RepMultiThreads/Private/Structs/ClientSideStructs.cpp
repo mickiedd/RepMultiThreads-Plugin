@@ -1,4 +1,10 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "Structs/ClientSideStructs.h"
+#include "HAL/PlatformFile.h"
+#include "Misc/FileHelper.h"
+#include "HAL/PlatformFileManager.h"
+#include "Misc/Paths.h"
 #include "Structs/ServerSideStructs.h"
 #include "HAL/PlatformTime.h"
 

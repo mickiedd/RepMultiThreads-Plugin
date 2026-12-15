@@ -1,4 +1,11 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "RepUtils.h"
+#include "Engine/BlueprintGeneratedClass.h"
+#include "Misc/Paths.h"
+#include "Misc/FileHelper.h"
+#include "UObject/Package.h"
+#include "Engine/World.h"
 #include "TsRepArchive3Relevancy.h"
 #include "UObject/StructOnScope.h"
 

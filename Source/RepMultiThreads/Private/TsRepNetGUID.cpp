@@ -1,4 +1,13 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "TsRepNetGUID.h"
+#include "UObject/Package.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/GameInstance.h"
+#include "Engine/Engine.h"
+#include "Engine/NetDriver.h"
+#include "Engine/World.h"
+#include "Misc/Paths.h"
 
 #include "TsRep.h"
 #include "TsRepRouter.h"

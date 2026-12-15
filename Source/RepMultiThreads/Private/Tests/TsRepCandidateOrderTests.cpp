@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // TsRepCandidateOrderTests.cpp
 // Regression coverage for the ObjPlayer candidate ordering (TsRepCandidateOrder), which decides what
 // a budget-starved connection actually receives.

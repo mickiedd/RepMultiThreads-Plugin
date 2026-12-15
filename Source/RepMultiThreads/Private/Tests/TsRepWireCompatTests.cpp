@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // Automation tests for wire-compatibility handling of untrusted/version-skewed peer input.
 // Console shortcut: Automation RunTests RepMultiThreads.WireCompat
 //

@@ -1,4 +1,10 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "TsRepReplay.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "HAL/FileManager.h"
+#include "UObject/Package.h"
 
 #include "RepUtils.h"
 #include "TsRep.h"

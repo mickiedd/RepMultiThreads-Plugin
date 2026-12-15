@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #pragma once
 #include "TsRepArchive.h"
 #include "TsRepEndpoint.h"

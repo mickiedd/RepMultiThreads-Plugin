@@ -1,3 +1,4 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "RepMultiThreads.h"
@@ -20,6 +21,7 @@
 
 #define LOCTEXT_NAMESPACE "FRepMultiThreadsModule"
 
+#if !UE_BUILD_SHIPPING
 // GIsTsRepThreadStatEnabled is defined in TsRepThread.cpp.
 extern bool GIsTsRepThreadStatEnabled;
 // GClientBandwidthProfileEnabled is defined in TsRepThread_Client.cpp and controls client receiver-side bandwidth capture.
@@ -31,6 +33,7 @@ static int32 GetClientWsPort()
 	static IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(TEXT("tsrep.WsDebug.ClientPort"));
 	return CVar ? CVar->GetInt() : 9877;
 }
+#endif
 
 void FRepMultiThreadsModule::StartupModule()
 {
@@ -43,10 +46,12 @@ void FRepMultiThreadsModule::StartupModule()
 #if UE_BUILD_DEVELOPMENT
 		FRmtBenchmarkCounters::bEnabled = FParse::Param(FCommandLine::Get(), TEXT("RmtBenchmark"));
 #endif
+#if !UE_BUILD_SHIPPING
 		StatTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
 			FTickerDelegate::CreateRaw(this, &FRepMultiThreadsModule::OnStatsTick),
 			0.0f
 		);
+#endif
 	}
 	else
 	{
@@ -58,9 +63,7 @@ void FRepMultiThreadsModule::StartupModule()
 		PreLoadMapHandle = FCoreUObjectDelegates::PreLoadMap.AddRaw(this, &FRepMultiThreadsModule::OnPreLoadMap);
 		PostLoadMapHandle = FCoreUObjectDelegates::PostLoadMapWithWorld.AddRaw(this, &FRepMultiThreadsModule::OnPostLoadMapWithWorld);
 
-		// Client-only: register the receiver-side Rep Stats ticker. The client WS server is lazily
-		// created on first enable, mirroring the server path. Gated at tick time by
-		// tsrep.ClientBandwidthProfile.Enable + tsrep.WsDebug.Enable so it costs ~0 when off.
+		// Keep the reconnect watchdog's game-thread heartbeat active in Shipping.
 		ClientStatTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
 			FTickerDelegate::CreateRaw(this, &FRepMultiThreadsModule::OnClientStatsTick),
 			0.0f
@@ -70,7 +73,9 @@ void FRepMultiThreadsModule::StartupModule()
 
 void FRepMultiThreadsModule::ShutdownModule()
 {
+#if !UE_BUILD_SHIPPING
 	FTSTicker::GetCoreTicker().RemoveTicker(StatTickerHandle);
+#endif
 	FTSTicker::GetCoreTicker().RemoveTicker(ClientStatTickerHandle);
 
 	if (WorldCleanupHandle.IsValid())
@@ -91,6 +96,7 @@ void FRepMultiThreadsModule::ShutdownModule()
 	FTsRep::Cache().bClientMapLoadInProgress = false;
 	FTsRep::Cache().ClientGameThreadHeartbeatSeconds = 0.0;
 
+#if !UE_BUILD_SHIPPING
 	if (WsServer.IsValid())
 	{
 		WsServer->Shutdown();
@@ -102,6 +108,7 @@ void FRepMultiThreadsModule::ShutdownModule()
 		ClientWsServer->Shutdown();
 		ClientWsServer.Reset();
 	}
+#endif
 
 	// Stop the consumer while FTsRep is still valid because the router tick reads replication
 	// state. Keep its closed runnable published while the producer threads unwind, then destroy it.
@@ -149,6 +156,7 @@ void FRepMultiThreadsModule::OnPostLoadMapWithWorld(UWorld* LoadedWorld)
 		LoadedWorld ? *LoadedWorld->GetName() : TEXT("<null>"));
 }
 
+#if !UE_BUILD_SHIPPING
 bool FRepMultiThreadsModule::OnStatsTick(float DeltaTime)
 {
 // Enable server stats debugging only on dedicated servers; clients ignore this path.
@@ -177,6 +185,7 @@ bool FRepMultiThreadsModule::OnStatsTick(float DeltaTime)
 	WsServer->BroadcastBandwidthRecords();
 	return true;
 }
+#endif
 
 bool FRepMultiThreadsModule::OnClientStatsTick(float DeltaTime)
 {
@@ -199,7 +208,8 @@ bool FRepMultiThreadsModule::OnClientStatsTick(float DeltaTime)
 		FTsRep::Cache().LocalClientPingMs = State ? uint16(State->GetCompressedPing()) * 4 : 0;
 	}
 
-// Collection and broadcast share one master switch. When off, the ring buffer stays empty, no WebSocket server is created, and the cost is nearly zero.
+#if !UE_BUILD_SHIPPING
+	// The optional profiler never runs in Shipping.
 	if (!GClientBandwidthProfileEnabled) return true;
 	if (!FTsRep::IsValid())              return true;
 
@@ -211,6 +221,7 @@ bool FRepMultiThreadsModule::OnClientStatsTick(float DeltaTime)
 	}
 
 	ClientWsServer->BroadcastClientBandwidthRecords();
+#endif
 	return true;
 }
 

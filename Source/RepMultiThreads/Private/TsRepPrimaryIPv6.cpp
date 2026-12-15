@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "TsRepPrimaryIPv6.h"
 
 #include "HAL/IConsoleManager.h"

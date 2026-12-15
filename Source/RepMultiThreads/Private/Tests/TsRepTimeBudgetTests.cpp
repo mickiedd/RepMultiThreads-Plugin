@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // Automation tests for fair shared-pool budget allocation.
 // Console shortcut: Automation RunTests RepMultiThreads.TimeBudget
 

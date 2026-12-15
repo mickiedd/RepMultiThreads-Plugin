@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #pragma once
 #include "TsPlayerControllerBase.h"
 #include "GameFramework/PlayerState.h"

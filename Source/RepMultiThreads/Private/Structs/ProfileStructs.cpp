@@ -1,4 +1,11 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "Structs/ProfileStructs.h"
+#include "Engine/NetDriver.h"
+#include "Engine/World.h"
+#include "Misc/Paths.h"
+#include "Misc/FileHelper.h"
+#include "UObject/TextProperty.h"
 #include "RepUtils.h"
 #include "TsRep.h"
 

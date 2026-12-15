@@ -1,5 +1,9 @@
-﻿#pragma once
+﻿// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
+#pragma once
 #include "TsRepObjResyncPolicy.h"
+#include "HAL/ThreadSafeBool.h"
+#include "Misc/NetworkGuid.h"
 #include "CoreMinimal.h"
 // Defines WITH_EDITOR / UE_SERVER. CoreMinimal.h does not pull Misc/Build.h in, and the
 // LogTsRepThread verbosity gate below depends on both, so include it explicitly rather

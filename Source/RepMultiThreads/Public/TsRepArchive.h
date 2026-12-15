@@ -1,6 +1,12 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #pragma once
 
 #include "CoreMinimal.h"
+#include "UObject/CoreNetTypes.h"
+#include "Misc/NetworkGuid.h"
+#include "Serialization/MemoryReader.h"
+#include "Serialization/MemoryWriter.h"
 #include "GameFramework/OnlineReplStructs.h"
 #include "Enums/TsRepEnums.h"
 #include "Structs/ISerializableNetData.h"
@@ -8,6 +14,8 @@
 #include "TsRepDebugStr.h"
 #include "Serialization/BitWriter.h"
 #include "TsRepArchive.generated.h"
+
+class UNetConnection;
 
 #ifdef REP_DEBUG_ENABLED
 #define Ensure(expr) \

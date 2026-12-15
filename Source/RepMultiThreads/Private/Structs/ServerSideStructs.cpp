@@ -1,4 +1,8 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "Structs/ServerSideStructs.h"
+#include "Misc/Paths.h"
+#include "Misc/FileHelper.h"
 
 #include "TsRep.h"
 #include "HAL/PlatformTime.h"

@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #if WITH_DEV_AUTOMATION_TESTS
 
 // A plain IPv4 listener can block the router's dual-stack exclusive bind and swallow

@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // Regression coverage for the bounded client UDP receive drain.
 
 #include "Misc/AutomationTest.h"

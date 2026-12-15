@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "GameNetDriver.h"
 #include "TsRepIdleAck.h"
 #include "Misc/AutomationTest.h"

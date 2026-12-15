@@ -1,4 +1,7 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "TsPlayerControllerBase.h"
+#include "TimerManager.h"
 
 #include "Engine/PackageMapClient.h"
 #include "Net/UnrealNetwork.h"

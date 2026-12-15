@@ -1,6 +1,10 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #pragma once
 
 #include "TsRepClientFlowControl.h"
+#include "Engine/NetSerialization.h"
+#include "Misc/NetworkGuid.h"
 
 // Macro to indicate no retry is needed for certain operations
 #define OBJECT_UNIQUE_TYPE uint32

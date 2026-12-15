@@ -1,3 +1,4 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
 // Copyright Nova Core. All Rights Reserved.
 
 #pragma once

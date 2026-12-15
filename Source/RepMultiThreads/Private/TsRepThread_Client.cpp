@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "TsRepSocket.h"
 #include "TsRepIPv6Diagnostics.h"
 #include "Sockets.h"

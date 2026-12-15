@@ -1,4 +1,6 @@
-﻿#include "Sockets.h"
+﻿// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
+#include "Sockets.h"
 #include "SocketSubsystem.h"
 #include "Common/UdpSocketBuilder.h"
 #include "Interfaces/IPv4/IPv4Address.h"

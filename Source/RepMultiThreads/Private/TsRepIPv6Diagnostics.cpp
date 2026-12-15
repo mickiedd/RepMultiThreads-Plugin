@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "TsRepIPv6Diagnostics.h"
 #include "TsRepEndpoint.h"
 #include "TsRepRouterProtocol.h"

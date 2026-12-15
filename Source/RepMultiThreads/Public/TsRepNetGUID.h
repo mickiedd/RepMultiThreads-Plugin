@@ -1,6 +1,9 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #pragma once
 
 #include "CoreMinimal.h"
+#include "UObject/WeakObjectPtr.h"
 #include "Misc/NetworkGuid.h"
 
 #define UNIVERSAL_NETGUID uint64

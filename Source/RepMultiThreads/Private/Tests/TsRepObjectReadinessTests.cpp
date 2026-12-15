@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // Regression coverage for obj-specific retry readiness. A resolved UObject is not sufficient:
 // payload application must remain pending until the actor/component has entered BeginPlay.
 

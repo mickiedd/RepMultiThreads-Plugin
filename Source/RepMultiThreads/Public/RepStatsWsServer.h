@@ -1,6 +1,10 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #pragma once
 
 #include "CoreMinimal.h"
+
+#if !UE_BUILD_SHIPPING
 #include "HAL/Runnable.h"
 #include "HAL/RunnableThread.h"
 #include "HAL/ThreadSafeBool.h"
@@ -12,22 +16,11 @@ class FRepStatsPlayerPingDeltaState;
 struct FPendingStatsInput;
 
 /**
-* Built-in WebSocket server: browsers connect directly to UE without an external relay.
- *
-* How it works:
-*   UE listens on TCP -> completes the WebSocket handshake -> broadcasts JSON stats to connected browsers.
-*   The browser opens the static index.html and receives data through ws://127.0.0.1:PORT.
- *
-* Thread model:
-*   Game-thread Ticker -> Broadcast*(): throttle, copy a raw snapshot, and enqueue FPendingStatsInput (SPSC).
-*   Worker thread: accept connections, complete handshakes, dequeue raw data, serialize JSON, compress with
-*   zlib, frame, and send.
-*   Serialization and compression stay on the worker thread, keeping the game thread and measured stats clean.
- *
-* Console variables:
-*   tsrep.WsDebug.Enable  (int, default 0)    - master switch
-*   tsrep.WsDebug.Port    (int, default 9876) - listen port
-*   tsrep.WsDebug.Interval(float, default 1.0) - send interval in seconds
+ * Optional WebSocket diagnostics for local tools in non-Shipping builds.
+ * The worker listens on 127.0.0.1 only. Use on a trusted development machine.
+ * The game thread queues snapshots and the worker serializes, compresses and sends them.
+ * tsrep.WsDebug.Enable defaults to 0. The default ports are 9876 on dedicated
+ * servers and 9877 on clients. The default broadcast interval is 0.1 seconds.
  */
 class REPMULTITHREADS_API FRepStatsWsServer : public FRunnable
 {
@@ -209,6 +202,8 @@ private:
 	int32 ListenPort = -1;
 
 	FThreadSafeBool        bStopRequested;
+	// Do not queue snapshots while another local process owns the debug port.
+	TAtomic<bool>          bListening{false};
 
 /** Raw game-thread to worker queue (SPSC, lock-free). The worker serializes, compresses, frames, and sends. */
 	TQueue<TUniquePtr<FPendingStatsInput>, EQueueMode::Spsc> PendingStatsInputs;
@@ -236,3 +231,4 @@ private:
 /** String dictionary for repeated object/property names. Worker-thread only because serialization runs there. */
 	FStringDictionary StringDict;
 };
+#endif // !UE_BUILD_SHIPPING

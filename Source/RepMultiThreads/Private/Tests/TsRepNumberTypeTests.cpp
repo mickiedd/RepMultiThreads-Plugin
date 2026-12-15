@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 // TsRepNumberTypeTests.cpp
 // Automation tests for GetNumberTypeActualSize().
 //
@@ -5,6 +7,7 @@
 // Console shortcut:          Automation RunTests RepMultiThreads.NumberType
 
 #include "Misc/AutomationTest.h"
+#include "UObject/Package.h"
 #include "Engine/Texture2D.h"
 #include "TsRepArchive.h"
 

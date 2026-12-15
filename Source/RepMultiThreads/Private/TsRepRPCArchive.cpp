@@ -1,4 +1,10 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "TsRepRPCArchive.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/Engine.h"
+#include "Engine/NetConnection.h"
+#include "Engine/GameInstance.h"
 
 #include "EngineUtils.h"
 #include "TsRep.h"

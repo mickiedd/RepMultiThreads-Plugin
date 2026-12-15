@@ -1,8 +1,18 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #ifdef _WIN32
 #pragma warning(push)
 #pragma warning(disable: 4702) // unreachable code
 #endif
 #include "TsRepArchive.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/GameInstance.h"
+#include "Engine/Engine.h"
+#include "Engine/World.h"
+#include "Engine/NetDriver.h"
+#include "Engine/NetConnection.h"
+#include "Misc/Paths.h"
+#include "Misc/FileHelper.h"
 #include "TsRepThread.h"
 #include "RepUtils.h"
 #include "TsRep.h"
@@ -1006,8 +1016,7 @@ bool FTsRepArchive::InitChangedList(const uint64 UniquePlayerId)
 	ChangedList.FindOrAdd(UniquePlayerId).Empty(PropertiesMap.Num());
 	HashAcked.FindOrAdd(UniquePlayerId) = false;
 	SCOPE_CYCLE_COUNTER(STAT_TsRep_InitChangedList1);
-	int32 Index = 0;
-	for (const auto& Item : PropertiesMap)
+	for (int32 Index = 0; Index < PropertiesMap.Num(); ++Index)
 	{
 		SCOPE_CYCLE_COUNTER(STAT_TsRep_InitChangedList2);
 		bool bChanged = EverChangedBitList.Num() > Index ? EverChangedBitList[Index] : false;
@@ -1021,7 +1030,6 @@ bool FTsRepArchive::InitChangedList(const uint64 UniquePlayerId)
 		}
 		ChangedList[UniquePlayerId].Add(bChanged);
 		SCOPE_CYCLE_COUNTER(STAT_TsRep_InitChangedList3);
-		++Index;
 	}
 	if (GIsNpDebugEnabled)
 	{
@@ -4153,12 +4161,7 @@ FTsRepChangedPropertyIndices FTsRepArchive::InnerWrite(const TBitArray<>& InBitL
 
 TBitArray<> FTsRepArchive::GenerateFullChangedBits()
 {
-	TBitArray<> FullDataChangedBits;
-	for (auto& Item : PropertiesMap)
-	{
-		FullDataChangedBits.Add(true);
-	}
-	return FullDataChangedBits;
+	return TBitArray<>(true, PropertiesMap.Num());
 }
 
 bool FTsRepArchive::WriteFullData(FBitWriter& Writer, const bool bInOwner TSREP_DEBUG_STR_OUT_PARAM_TAIL)

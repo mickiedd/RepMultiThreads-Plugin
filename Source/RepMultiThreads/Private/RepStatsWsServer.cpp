@@ -1,5 +1,8 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "RepStatsWsServer.h"
 
+#if !UE_BUILD_SHIPPING
 #include "RepStatsPlayerPingDelta.h"
 #include "TsRep.h"
 #include "Sockets.h"
@@ -45,7 +48,7 @@ struct FPendingStatsInput
 static TAutoConsoleVariable<int32> CVarWsEnable(
 	TEXT("tsrep.WsDebug.Enable"),
 	0,
-	TEXT("启用内置 WebSocket 统计服务器（浏览器直连调试面板）。0=关闭 1=启用"),
+	TEXT("Enable WebSocket diagnostics on 127.0.0.1 for local development tools. Disabled by default."),
 	ECVF_Default
 );
 
@@ -269,12 +272,15 @@ bool FRepStatsWsServer::Init()
 uint32 FRepStatsWsServer::Run()
 {
 	ISocketSubsystem* SS = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+	if (!SS) return 0;
 
 	while (!bStopRequested)
 	{
 // When disabled, release the listen Socket and sleep.
 		if (!CVarWsEnable.GetValueOnAnyThread())
 		{
+			bListening.Store(false);
+			PendingStatsInputs.Empty();
 			if (ListenSocket)
 			{
 				ListenSocket->Close();
@@ -298,7 +304,13 @@ uint32 FRepStatsWsServer::Run()
 		{
 // Prefer the port supplied at startup; <=0 falls back to the server port CVar.
 			const int32 Port = ListenPort > 0 ? ListenPort : CVarWsPort.GetValueOnAnyThread();
-			ListenSocket = SS->CreateSocket(NAME_Stream, TEXT("RepStatsWsListen"), false);
+			if (Port < 1 || Port > MAX_uint16)
+			{
+				UE_LOG(LogNet, Warning, TEXT("[RepStatsWsServer] Invalid local debug port %d"), Port);
+				FPlatformProcess::Sleep(1.0f);
+				continue;
+			}
+			ListenSocket = SS->CreateSocket(NAME_Stream, TEXT("RepStatsWsListen"), FNetworkProtocolTypes::IPv4);
 			if (!ListenSocket)
 			{
 				UE_LOG(LogNet, Warning, TEXT("[RepStatsWsServer] 创建监听 Socket 失败"));
@@ -306,14 +318,12 @@ uint32 FRepStatsWsServer::Run()
 				continue;
 			}
 
-			ListenSocket->SetReuseAddr(true);
-			ListenSocket->SetNonBlocking(true);
-
-			TSharedRef<FInternetAddr> Addr = SS->CreateInternetAddr();
-			Addr->SetAnyAddress();
+			// Never expose player or traffic diagnostics on a network interface.
+			TSharedRef<FInternetAddr> Addr = SS->CreateInternetAddr(FNetworkProtocolTypes::IPv4);
+			Addr->SetLoopbackAddress();
 			Addr->SetPort(Port);
-
-			if (!ListenSocket->Bind(*Addr) || !ListenSocket->Listen(8))
+			if (!Addr->IsValid() || !ListenSocket->SetNonBlocking(true) ||
+				!ListenSocket->Bind(*Addr) || !ListenSocket->Listen(8))
 			{
 				UE_LOG(LogNet, Warning, TEXT("[RepStatsWsServer] 绑定/监听端口 %d 失败"), Port);
 				SS->DestroySocket(ListenSocket);
@@ -321,7 +331,8 @@ uint32 FRepStatsWsServer::Run()
 				FPlatformProcess::Sleep(2.0f);
 				continue;
 			}
-			UE_LOG(LogNet, Log, TEXT("[RepStatsWsServer] 已监听 ws://0.0.0.0:%d"), Port);
+			bListening.Store(true);
+			UE_LOG(LogNet, Log, TEXT("[RepStatsWsServer] Listening on ws://127.0.0.1:%d"), Port);
 		}
 
 // 1. Accept new connections.
@@ -483,6 +494,7 @@ uint32 FRepStatsWsServer::Run()
 	}
 
 // Shutdown: release all resources.
+	bListening.Store(false);
 	ISocketSubsystem* CleanSS = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
 	for (FClientState& C : Clients)
 	{
@@ -512,7 +524,7 @@ void FRepStatsWsServer::Stop()
 
 void FRepStatsWsServer::BroadcastStats(const FTsRepNetProfileInfo& InStats)
 {
-	if (!CVarWsEnable.GetValueOnGameThread()) return;
+	if (!bListening.Load() || !CVarWsEnable.GetValueOnGameThread()) return;
 	if (!CVarWsSendStats.GetValueOnGameThread()) return;
 	if (!FTsRep::IsValid()) return;
 
@@ -529,7 +541,7 @@ void FRepStatsWsServer::BroadcastStats(const FTsRepNetProfileInfo& InStats)
 
 void FRepStatsWsServer::BroadcastPlayerPings()
 {
-	if (!CVarWsEnable.GetValueOnGameThread())
+	if (!bListening.Load() || !CVarWsEnable.GetValueOnGameThread())
 	{
 		bPlayerPingStreamResetPending = true;
 		return;
@@ -621,7 +633,7 @@ void FRepStatsWsServer::BroadcastPlayerPings()
 
 void FRepStatsWsServer::BroadcastBandwidthRecords()
 {
-	if (!CVarWsEnable.GetValueOnGameThread()) return;
+	if (!bListening.Load() || !CVarWsEnable.GetValueOnGameThread()) return;
 	if (!FTsRep::IsValid()) return;
 
 	// Drain records accumulated since the last broadcast (cheap move under the mutex).
@@ -646,7 +658,7 @@ void FRepStatsWsServer::BroadcastBandwidthRecords()
 
 void FRepStatsWsServer::BroadcastClientBandwidthRecords()
 {
-	if (!CVarWsEnable.GetValueOnGameThread()) return;
+	if (!bListening.Load() || !CVarWsEnable.GetValueOnGameThread()) return;
 	if (!FTsRep::IsValid()) return;
 
 	// Drain client-side records accumulated since the last broadcast (cheap move under the mutex).
@@ -1153,3 +1165,4 @@ FString FRepStatsWsServer::SerializeStats(const FTsRepNetProfileInfo& S)
 		S.NumMissingReportPreCheckCapped
 	);
 }
+#endif // !UE_BUILD_SHIPPING

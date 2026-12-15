@@ -1,7 +1,13 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
 // Copyright Epic Games, Inc. All Rights Reserved.
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Engine/World.h"
+#include "Containers/Queue.h"
+#include "GameFramework/GameModeBase.h"
+#include "UObject/CoreNetTypes.h"
+#include "UObject/UObjectIterator.h"
 #include "TsRepThread.h"
 #include "TsRepNetGUID.h"
 #include "TsRepReliableRpcTracker.h"

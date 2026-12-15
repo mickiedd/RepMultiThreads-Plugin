@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "TsRepRouter.h"
 #include "RmtBenchmarkCounters.h"
 #include "TsRepIPv6Diagnostics.h"
