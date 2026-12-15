@@ -6,6 +6,7 @@ param(
     [ValidateRange(2, 60)] [int] $ClientCount = 5,
     [switch] $Uncapped,
     [switch] $StagedClients,
+    [switch] $StagedServer,
     [long] $ServerCpuMask = 0,
     [long] $ClientCpuMask = 0,
     [ValidateRange(1, 1000)] [int] $Pairs = 2,
@@ -19,12 +20,27 @@ param(
     [ValidateRange(1,4095)] [int] $SetupBatch = 8,
     [ValidateRange(1024, 55535)] [int] $Port = 18771,
     [ValidateRange(1024, 65535)] [int] $RouterPort = 18772,
-    [ValidateRange(1, 86400)] [int] $TimeoutSeconds = 600
+    [ValidateRange(1, 86400)] [int] $TimeoutSeconds = 600,
+    [switch] $LossBurst,
+    [ValidateRange(0, 250)] [int] $LagMs = 0
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Headless.ps1"
+# Either optional flag selects a separate recovery exercise. With no flags
+# the original benchmark defaults, driver order and output location apply.
+$Recovery = $LossBurst.IsPresent -or $LagMs -gt 0
+if ($Recovery) {
+    if (!$PSBoundParameters.ContainsKey('Modes')) { $Modes = @('WorkersTick') }
+    if (!$PSBoundParameters.ContainsKey('Pairs')) { $Pairs = 1 }
+    if (!$PSBoundParameters.ContainsKey('Seconds')) { $Seconds = 6 }
+    if (!$PSBoundParameters.ContainsKey('Loads')) { $Loads = @('20') }
+    if ($LossBurst -and ($Hz -lt 10 -or $Seconds -lt 3)) {
+        throw 'A 225 ms loss burst needs at least 10 Hz and three seconds of measured traffic.'
+    }
+}
 $ProjectDir = [IO.Path]::GetFullPath($ProjectDir)
 $Project = (Resolve-Path -LiteralPath (Join-Path $ProjectDir 'RmtHost.uproject')).Path
+Assert-RmtHostEngine $Project $EngineRoot
 $Editor = (Resolve-Path -LiteralPath (Join-Path $EngineRoot 'Engine\Binaries\Win64\UnrealEditor.exe')).Path
 $LoadList = ($Loads -join ',') -replace '\s+', ''
 if ($LoadList -notmatch '^\d+(,\d+)*$') { throw 'Use a comma-separated list of integer loads.' }
@@ -47,12 +63,14 @@ foreach ($Requested in ($Modes -join ',').Split(',')) {
     $Order += $Mode
 }
 
-$Root = Join-Path (Split-Path -Parent $Project) ('Saved\Benchmarks\' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
+if ($Recovery -and $Order -contains 'Native') { throw 'Secondary transport recovery requires Workers or WorkersTick.' }
+$Group = if ($Recovery) { 'Recovery' } else { 'Benchmarks' }
+$Root = Join-Path (Split-Path -Parent $Project) ("Saved\$Group\" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
 New-Item -ItemType Directory -Path $Root | Out-Null
 Write-Host "Benchmark results $Root"
 $System = Get-CimInstance -ClassName Win32_OperatingSystem
 $Processors = Get-CimInstance -ClassName Win32_Processor
-[ordered]@{
+$RunSettings = [ordered]@{
     StartedUtc = [datetime]::UtcNow.ToString('o')
     OS = "$($System.Caption) $($System.Version)"
     CPU = @($Processors | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed)
@@ -65,6 +83,7 @@ $Processors = Get-CimInstance -ClassName Win32_Processor
     ClientFPS = $true
     Uncapped = $Uncapped.IsPresent
     StagedClients = $StagedClients.IsPresent
+    StagedServer = $StagedServer.IsPresent
     ServerCpuMask = $ServerCpuMask
     ClientCpuMask = $ClientCpuMask
     WorkerNativeHz = 1
@@ -76,13 +95,20 @@ $Processors = Get-CimInstance -ClassName Win32_Processor
     SetupBatch = $SetupBatch
     DisableFrequencyLimit = $DisableFrequencyLimit.IsPresent
     DisableCompression = $DisableCompression.IsPresent
-} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Root 'system.json') -Encoding UTF8
+}
+if ($Recovery) {
+    $RunSettings['LossBurst'] = $LossBurst.IsPresent
+    $RunSettings['LagMs'] = $LagMs
+}
+$RunSettings | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Root 'system.json') -Encoding UTF8
 
 # The engine requires the section name on each individual config override.
 $Common = @(
     '-Multiprocess -nullrhi -nosound -unattended -nopause -nosplash -NoCrashDialog -NoLiveCoding -NoShaderCompile -NoLogTimes'
     "-TsRepRouterPort=$RouterPort -RmtBenchmark -RmtClientCount=$ClientCount -RmtBenchSeed=$Seed -RmtSetupBatch=$SetupBatch"
     "-RmtBenchSeconds=$Seconds -RmtBenchLoads=$LoadList -RmtBenchHz=$Hz -RmtBenchRepeats=$Repeats"
+    if ($LossBurst) { '-RmtLossBurst' }
+    if ($LagMs) { "-RmtLagMs=$LagMs" }
     '-ini:Engine:[SystemSettings]:tsrep.IsTsRepThreadStatEnabled=0'
     if (!$Uncapped) { '-ini:Engine:[/Script/OnlineSubsystemUtils.IpNetDriver]:NetServerMaxTickRate=30' }
     '-ini:Engine:[/Script/OnlineSubsystemUtils.IpNetDriver]:MaxClientRate=2000000'
@@ -154,13 +180,75 @@ function Wait-RmtBenchSignal([string] $Name) {
         if ([IO.File]::Exists($FailFlag)) { throw "Benchmark failure in $RunDir" }
         foreach ($Peer in $Peers) {
             if ($Peer.Process.HasExited) { throw "Unexpected exit $($Peer.Process.ExitCode). See $($Peer.Log)" }
-            if ($Clock.Elapsed.TotalSeconds -lt $LastLaunch + 12) { Set-RmtPeerAffinity $Peer }
+            if ($ClientCpuMask -and $Peer.Name -ne 'server' -and !$Connected.ContainsKey($Peer.Name)) {
+                $LogText = if (Test-Path -LiteralPath $Peer.Log) { Get-Content -LiteralPath $Peer.Log -Raw } else { '' }
+                $Started = [string]$LogText -match 'RMT_BENCH_CONFIG\b'
+                Set-RmtPeerAffinity $Peer -VerifyOnly:$Started
+                if ($Started -or $LogText -match 'Welcomed by server') { $Connected[$Peer.Name] = $true }
+            }
         }
         if ([IO.File]::Exists($Signal)) { return }
         if ($Clock.Elapsed.TotalSeconds - $Activity.Time -ge 10) { Save-RmtBackgroundActivity }
         Start-Sleep -Milliseconds 500
     }
     throw "Timed out waiting for $Signal"
+}
+
+function Assert-RmtRecovery([string] $Directory) {
+    $ServerLog = [IO.File]::ReadAllText((Join-Path $Directory 'server.log'))
+    if ($ServerLog -match '\[MissingPacketStats\][^\r\n]* Resets:[1-9]\d*\b') {
+        throw "A connection reset during the recovery exercise in $Directory"
+    }
+    if ($LagMs -and $ServerLog -notmatch "RMT_RECOVERY_LAG requested_ms=$LagMs\b") {
+        throw "Missing lag command evidence in $Directory"
+    }
+    $Rows = @(Import-Csv -LiteralPath (Join-Path $Directory 'server.csv'))
+    if ($Rows.Count -ne $LoadList.Split(',').Count * $Repeats) { throw "Missing recovery phases in $Directory" }
+    $ClientLogs = foreach ($Index in 1..$ClientCount) {
+        [IO.File]::ReadAllText((Join-Path $Directory "client$Index.log"))
+    }
+    $Results = foreach ($Row in $Rows) {
+        $Phase = [int]$Row.phase
+        $Expected = [int]$Row.events
+        if ($Expected -lt 1 -or [long]$Row.echoes -ne [long]$Expected * $ClientCount) {
+            throw "Missing reliable echoes in $Directory phase $Phase"
+        }
+        $Recovered = 0
+        if ($LossBurst) {
+            # Require actual gap recovery for every player within this phase.
+            # Disconnect summaries from later phases cannot satisfy this check.
+            $Section = [regex]::Match($ServerLog, "(?s)RMT_BENCH_SETUP phase=$Phase\b.*?RMT_BENCH_STAGE_PASS phase=$Phase\b")
+            $Resent = [regex]::Matches($Section.Value, '\[MissingPacketStats\] Player\[(\d+),[^\r\n]*? MissingEvents:[1-9]\d* ResentPackets:[1-9]\d* Resets:0\b')
+            $Recovered = @($Resent | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique).Count
+            if ($Recovered -ne $ClientCount) {
+                throw "Observed server retransmissions for $Recovered of $ClientCount players in $Directory phase $Phase"
+            }
+        }
+        $Minimum = [double]::PositiveInfinity
+        foreach ($Log in $ClientLogs) {
+            if ($LossBurst -and $Log -notmatch "(?s)RMT_RECOVERY_LOSS_BEGIN phase=$Phase\b.*?RMT_RECOVERY_LOSS_END phase=$Phase\b") {
+                throw "Missing loss pulse evidence in $Directory phase $Phase"
+            }
+            $Delivered = [regex]::Match($Log, "RMT_RECOVERY_DELIVERED phase=$Phase events=$Expected minimum_rpc_ms=([\d.]+)")
+            if (!$Delivered.Success) { throw "Missing client delivery evidence in $Directory phase $Phase" }
+            $Minimum = [math]::Min($Minimum, [double]$Delivered.Groups[1].Value)
+        }
+        if ($Minimum + 0.01 -lt $LagMs) { throw "Observed RPC latency below $LagMs ms in $Directory phase $Phase" }
+        [pscustomobject]@{
+            Phase = $Phase
+            Clients = $ClientCount
+            LossBurst = $LossBurst.IsPresent
+            ClientsWithResends = $Recovered
+            LagMs = $LagMs
+            MinimumRpcMs = $Minimum
+            Echoes = [long]$Row.echoes
+        }
+    }
+    $Evidence = Join-Path $Directory 'recovery.csv'
+    $CsvOptions = @{ LiteralPath = $Evidence; Encoding = 'UTF8' }
+    if ($PSVersionTable.PSVersion.Major -lt 6) { $CsvOptions.NoTypeInformation = $true }
+    $Results | Export-Csv @CsvOptions
+    Write-Host "Verified recovery evidence in $Evidence"
 }
 
 function Invoke-RmtBenchmark([string] $Mode, [int] $Pair) {
@@ -171,7 +259,7 @@ function Invoke-RmtBenchmark([string] $Mode, [int] $Pair) {
     $Peers = @()
     $Activity = @{ Time = 0.0; Previous = $null }
     $Clock = [Diagnostics.Stopwatch]::StartNew()
-    $LastLaunch = 0
+    $Connected = @{}
     Save-RmtBackgroundActivity
     try {
         $Peers += Start-RmtBenchPeer 'server' "/Engine/Maps/Entry?game=/Script/RmtHost.RmtBenchGameMode?MaxPlayers=$ClientCount -server -port=$Port -multihome=127.0.0.1"
@@ -183,7 +271,6 @@ function Invoke-RmtBenchmark([string] $Mode, [int] $Pair) {
             $Peers += Start-RmtBenchPeer "client$Index" "127.0.0.1:$Port -game -RmtClientIndex=$Index$ClientFlags"
             if ($Index -gt 8) { Set-RmtPeerAffinity $Peers[$Index - 8] }
         }
-        $LastLaunch = $Clock.Elapsed.TotalSeconds
         Wait-RmtBenchSignal 'pass'
         foreach ($Peer in $Peers) { Set-RmtPeerAffinity $Peer -VerifyOnly }
         Save-RmtBackgroundActivity
@@ -215,6 +302,7 @@ function Invoke-RmtBenchmark([string] $Mode, [int] $Pair) {
         $Csv = Join-Path $RunDir "$($Peer.Name).csv"
         if (![IO.File]::Exists($Csv) -or (Get-Item -LiteralPath $Csv).Length -eq 0) { throw "Missing or empty $Csv" }
     }
+    if ($Recovery) { Assert-RmtRecovery $RunDir }
     Write-Host "Completed $Mode pair $Pair in $([math]::Round($Clock.Elapsed.TotalSeconds, 1)) seconds"
 }
 

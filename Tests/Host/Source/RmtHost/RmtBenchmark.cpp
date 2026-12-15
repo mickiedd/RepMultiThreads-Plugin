@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "RmtBenchmark.h"
 
 #include "RmtBenchMetrics.h"
@@ -39,6 +41,11 @@ FString Mode, Dir, Csv, MetricsRow;
 TArray<int32> Loads;
 int32 Phase = 0, Count = 0, Hz = 10, Warmup = 0, Steps = 0, Seed = 1;
 bool bWorkers = false, bFailed = false;
+// Optional recovery runs use the plugin's own secondary transport simulator.
+// Keep UE's primary actor channel and the client-to-server echo path untouched.
+bool bLossBurst = false;
+int32 LagMs = 0;
+double ResumeDeliveryAt = 0.0;
 double NextPoll = 0, Deadline = 0;
 TArray<ARmtBenchController*> Peers;
 TArray<AActor*> Actors;
@@ -73,6 +80,17 @@ void Fail(const FString& Reason)
 	bFailed = true;
 	UE_LOG(LogTemp, Error, TEXT("RMT_BENCH_FAIL phase=%d %s"), Phase, *Reason);
 	Save(TEXT("fail.flag"), Reason);
+}
+
+void SetTransportSimulation(EServerExecCmdType Command, int32 Value)
+{
+	FTsRepRunnable* Worker = FTsRep::Thread()[ERepFun_Main];
+	if (!Worker || !Worker->IsRunning())
+	{
+		Fail(TEXT("Secondary transport worker unavailable for the recovery exercise"));
+		return;
+	}
+	Worker->ExecCommand(Command, 0, FString::FromInt(Value));
 }
 
 void Poll()
@@ -117,6 +135,14 @@ void Configure(UWorld* World, bool bServer)
 	int32 Seconds = 10, Repeats = 1;
 	FParse::Value(Cmd, TEXT("RmtBenchHz="), Hz);
 	FParse::Value(Cmd, TEXT("RmtBenchSeconds="), Seconds);
+	bLossBurst = FParse::Param(Cmd, TEXT("RmtLossBurst"));
+	FParse::Value(Cmd, TEXT("RmtLagMs="), LagMs);
+	if (LagMs < 0 || LagMs > 250 || ((LagMs || bLossBurst) && !bWorkers) ||
+		(bLossBurst && (Hz < 10 || Seconds < 3)))
+	{
+		Fail(TEXT("Recovery needs workers, 0-250 ms lag and at least 3 seconds at 10 Hz or higher for loss"));
+		return;
+	}
 	FParse::Value(Cmd, TEXT("RmtBenchRepeats="), Repeats);
 	FParse::Value(Cmd, TEXT("RmtBenchSeed="), Seed);
 	FParse::Value(Cmd, TEXT("RmtSetupBatch="), SetupBatch);
@@ -173,6 +199,12 @@ void Configure(UWorld* World, bool bServer)
 	}
 	UE_LOG(LogTemp, Display, TEXT("RMT_BENCH_CONFIG driver=%s mode=%s hz=%d steps=%d interval=%f stats=%d maxfps=%.1f workers=%d uncapped=%d effective=%.1f netrate=%d"),
 		*Actual, *Mode, Hz, Steps, Interval, Stats, GEngine->GetMaxFPS(), FTsRep::Thread().Num(), bUncapped, EffectiveRate, Driver->GetNetServerMaxTickRate());
+	if (bServer && LagMs)
+	{
+		SetTransportSimulation(EServerExecCmdType::Exec_NetLag, LagMs);
+		if (bFailed) return;
+		UE_LOG(LogTemp, Display, TEXT("RMT_RECOVERY_LAG requested_ms=%d"), LagMs);
+	}
 	Deadline = FPlatformTime::Seconds() + 600;
 	Csv = bServer ? TEXT("server.csv") : FString::Printf(TEXT("client%d.csv"), Index);
 	FString Head = TEXT("mode,phase,actors,hz,updates,events,");
@@ -257,6 +289,14 @@ void Event(uint64 Value, int32 Payload)
 	if (StepOf(Value) > Warmup)
 	{
 		Sample(Value, (StepOf(Value)-Warmup-1) * SlotsPerStep() + Slot / Group, SeenEvents, Events);
+		if (bLossBurst && Slot == 0 && StepOf(Value) == Warmup + 5)
+		{
+			// Drop live gameplay datagrams before receipt tracking. A later
+			// reliable publish exposes the gap and initiates normal recovery.
+			SetTransportSimulation(EServerExecCmdType::Exec_NetLoss, 100);
+			ResumeDeliveryAt = FPlatformTime::Seconds() + 0.225;
+			UE_LOG(LogTemp, Display, TEXT("RMT_RECOVERY_LOSS_BEGIN phase=%d step=5 duration_ms=225"), Phase);
+		}
 	}
 	if (bWorkers) RPC_TWO_PARAMS(CastChecked<ARmtWorkerLoad>(Owned), Echo, Value, Payload);
 	else CastChecked<ARmtNativeLoad>(Owned)->Echo(Value, Payload);
@@ -562,6 +602,12 @@ void ARmtBenchController::Tick(float DeltaSeconds)
 	using namespace RmtBench;
 	Poll();
 	if (bFailed) return;
+	if (ResumeDeliveryAt > 0 && FPlatformTime::Seconds() >= ResumeDeliveryAt)
+	{
+		SetTransportSimulation(EServerExecCmdType::Exec_NetLoss, 0);
+		ResumeDeliveryAt = 0.0;
+		UE_LOG(LogTemp, Display, TEXT("RMT_RECOVERY_LOSS_END phase=%d"), Phase);
+	}
 	if (State == EState::Joining)
 	{
 		if (bWorkers && (!FTsRep::IsValid() || !FTsRep::Thread()[ERepFun_Main]->GetActiveWireSessionId())) return;
@@ -582,6 +628,18 @@ void ARmtBenchController::Tick(float DeltaSeconds)
 		return;
 	}
 	if (Properties.IsEmpty()) { Fail(TEXT("No property notifications")); return; }
+	if (bLossBurst || LagMs)
+	{
+		if (ResumeDeliveryAt > 0 || Events.IsEmpty()) { Fail(TEXT("Incomplete recovery exercise")); return; }
+		float Minimum = Events[0];
+		for (float Latency : Events) Minimum = FMath::Min(Minimum, Latency);
+		if (Minimum + 0.01f < LagMs)
+		{
+			Fail(FString::Printf(TEXT("Observed RPC latency %.3f ms below requested %d ms"), Minimum, LagMs));
+			return;
+		}
+		UE_LOG(LogTemp, Display, TEXT("RMT_RECOVERY_DELIVERED phase=%d events=%d minimum_rpc_ms=%.3f"), Phase, Events.Num(), Minimum);
+	}
 	Save(Csv, Prefix() + Distribution(Properties) + TEXT(",") + Distribution(Events) + TEXT(",") + MetricsRow + TEXT("\n"), true);
 	State = EState::Finished;
 	Completed(Phase);

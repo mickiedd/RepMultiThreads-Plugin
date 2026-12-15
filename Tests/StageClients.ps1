@@ -5,7 +5,9 @@ param(
     [switch] $SkipCook
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\Headless.ps1"
 $Project = (Resolve-Path -LiteralPath (Join-Path $ProjectDir 'RmtHost.uproject')).Path
+Assert-RmtHostEngine $Project $EngineRoot
 $UAT = Join-Path $EngineRoot 'Engine\Build\BatchFiles\RunUAT.bat'
 $Cook = if ($SkipCook) { '-skipcook' } else { '-cook' }
 $PreviousBypass = $env:NO_PROXY

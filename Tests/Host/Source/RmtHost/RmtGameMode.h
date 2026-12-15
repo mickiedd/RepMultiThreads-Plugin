@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #pragma once
 
 #include "CoreMinimal.h"
@@ -44,6 +46,12 @@ public:
 	int32 LocalSlot = 0;
 	int32 GlobalRound = 1;
 	int32 PersonalRound = 1;
+
+	// The game instance survives non-seamless travel. Keep the old controller weak.
+	TWeakObjectPtr<APlayerController> WarmupController;
+	uint64 WarmupWire = 0;
+	uint64 WarmupPlayer = 0;
+	bool bReconnectReady = false;
 };
 
 UCLASS()
@@ -188,6 +196,7 @@ public:
 	ARmtGameMode();
 	virtual void BeginPlay() override;
 	virtual void PostLogin(APlayerController* NewPlayer) override;
+	virtual void Logout(AController* Exiting) override;
 	virtual void Tick(float DeltaSeconds) override;
 	void ReceiveReport(ARmtController* Controller, uint64 WireSession, uint64 ReceivedStamp, uint64 VisibleSum);
 
@@ -201,6 +210,10 @@ private:
 	UPROPERTY()
 	TArray<TObjectPtr<ARmtProbe>> Probes;
 
+	UPROPERTY()
+	TObjectPtr<APlayerController> WarmupController;
+
+	uint64 WarmupPlayer = 0;
 	TMap<uint64, uint64> WireByPlayer;
 	TSet<uint64> ReportedThisRound;
 	uint64 LastSetupPass = 0;

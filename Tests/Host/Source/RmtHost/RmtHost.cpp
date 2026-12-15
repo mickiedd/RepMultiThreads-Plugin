@@ -1,4 +1,8 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "CoreMinimal.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "Modules/ModuleManager.h"
 
 #if PLATFORM_WINDOWS

@@ -1,3 +1,5 @@
+// Copyright 2026 Mickie Zhou. All Rights Reserved.
+
 #include "RmtGameMode.h"
 
 #include "HAL/PlatformTime.h"
@@ -58,6 +60,17 @@ const FString& StopFile()
 		return Result;
 	}();
 	return Path;
+}
+
+const FString& ReconnectURL()
+{
+	static const FString URL = []
+	{
+		FString Value;
+		FParse::Value(FCommandLine::Get(), TEXT("RmtReconnectURL="), Value);
+		return Value;
+	}();
+	return URL;
 }
 
 void RegisterVariables()
@@ -274,6 +287,36 @@ void ARmtController::Tick(float DeltaSeconds)
 		return;
 	}
 
+	URmtGameInstance* State = CastChecked<URmtGameInstance>(GetGameInstance());
+	if (!ReconnectURL().IsEmpty() && !State->bReconnectReady)
+	{
+		const UNetDriver* Driver = GetWorld()->GetNetDriver();
+		const UGameNetConnection* Primary = Driver ? Cast<UGameNetConnection>(Driver->ServerConnection.Get()) : nullptr;
+		if (!Primary || !Primary->LocalPlayerId) return;
+		if (!State->WarmupWire)
+		{
+			// Only the literal loopback endpoint and the current server port are legal.
+			// No URL options, paths or DNS names can be introduced by the command line.
+			const int32 Port = Primary->GetTsRepPrimaryDSPort();
+			const FString Expected = FString::Printf(TEXT("%s:%d"),
+				FParse::Param(FCommandLine::Get(), TEXT("TsRepPrimaryIPv6")) ? TEXT("[::1]") : TEXT("127.0.0.1"), Port);
+			if (!Port || ReconnectURL() != Expected)
+			{
+				UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Invalid reconnect endpoint"));
+				return;
+			}
+			State->WarmupWire = Wire;
+			State->WarmupPlayer = Primary->LocalPlayerId;
+			State->WarmupController = this;
+			UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_RECONNECT_TRAVEL player=%llu wire=%llu"), State->WarmupPlayer, Wire);
+			ClientTravel(Expected, TRAVEL_Absolute);
+			return;
+		}
+		if (State->WarmupController.Get() == this || State->WarmupWire == Wire || State->WarmupPlayer == Primary->LocalPlayerId) return;
+		State->bReconnectReady = true;
+		UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_RECONNECT_READY player=%llu wire=%llu"), Primary->LocalPlayerId, Wire);
+	}
+
 	// Acknowledge only once all actors on this client have reached the same round.
 	// Actor channels, property packets and each RPC stream can arrive in any order.
 	const int32 Round = FMath::Min(NextRound, LastRound);
@@ -309,7 +352,6 @@ void ARmtController::Tick(float DeltaSeconds)
 		return;
 	}
 
-	URmtGameInstance* State = CastChecked<URmtGameInstance>(GetGameInstance());
 	if (Round == 1 && !State->LocalSlot)
 	{
 		State->LocalSlot = Owned->Slot;
@@ -377,6 +419,19 @@ void ARmtGameMode::PostLogin(APlayerController* NewPlayer)
 {
 	Super::PostLogin(NewPlayer);
 	if (StopFile().IsEmpty() || !IsRunningDedicatedServer()) return;
+	if (!WarmupPlayer && FParse::Param(FCommandLine::Get(), TEXT("RmtReconnect")))
+	{
+		const UGameNetConnection* Primary = Cast<UGameNetConnection>(NewPlayer->GetNetConnection());
+		if (!Primary || !Primary->LocalPlayerId)
+		{
+			UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Missing warmup player identity"));
+			return;
+		}
+		WarmupController = NewPlayer;
+		WarmupPlayer = Primary->LocalPlayerId;
+		UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_RECONNECT_WARMUP player=%llu"), WarmupPlayer);
+		return;
+	}
 	if (Controllers.Num() >= ClientCount())
 	{
 		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Unexpected extra connection"));
@@ -386,6 +441,16 @@ void ARmtGameMode::PostLogin(APlayerController* NewPlayer)
 	// Keep the late-join snapshot exercise. In large sessions, avoid
 	// opening every actor channel on the last client's first native pass.
 	if (Controllers.Num() <= ImmediateProbeCount) SpawnProbe(NewPlayer);
+}
+
+void ARmtGameMode::Logout(AController* Exiting)
+{
+	if (Exiting && Exiting == WarmupController.Get())
+	{
+		WarmupController = nullptr;
+		UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_RECONNECT_LOGOUT player=%llu"), WarmupPlayer);
+	}
+	Super::Logout(Exiting);
 }
 
 void ARmtGameMode::SpawnProbe(APlayerController* ProbeOwner)
@@ -449,6 +514,12 @@ void ARmtGameMode::PublishBatch()
 	NextPublishIndex = INDEX_NONE;
 	if (bPublishingFinish)
 	{
+		FTsRepEndpointLifecycleState Previous;
+		if (WarmupPlayer && (WarmupController || (FTsRep::Cache().GetEndpointLifecycleState(WarmupPlayer, Previous) && Previous.bRouteActive)))
+		{
+			UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Warmup player still active after reconnect"));
+			return;
+		}
 		UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_SERVER_PASS clients=%d rounds=%d"), ClientCount(), LastRound);
 	}
 }

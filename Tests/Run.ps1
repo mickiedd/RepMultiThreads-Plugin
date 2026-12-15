@@ -8,9 +8,11 @@ param(
     [ValidateRange(2, 60)] [int] $ClientCount = 5,
     [switch] $Uncapped,
     [switch] $StagedClients,
+    [switch] $StagedServer,
     [long] $ServerCpuMask = 0,
     [long] $ClientCpuMask = 0,
     [switch] $IPv6,
+    [switch] $Reconnect,
     [switch] $Shipping,
     [int] $TimeoutSeconds = 600
 )
@@ -30,17 +32,38 @@ if ($Stage -in 'All','Build') {
     New-Item -ItemType Directory -Path $Plugin -Force | Out-Null
     Copy-Item -Path "$PSScriptRoot\Host\*" -Destination $ProjectDir -Recurse
     Copy-Item -LiteralPath "$PSScriptRoot\..\RepMultiThreads.uplugin" -Destination $Plugin
+    # Keep the project and plugin descriptors aligned with the engine under test.
+    # Only the fresh test copy is edited.
+    $Line = Get-RmtEngineLine $EngineRoot
+    $PluginFile = Join-Path $Plugin 'RepMultiThreads.uplugin'
+    $TestDescriptor = Get-Content -LiteralPath $PluginFile -Raw | ConvertFrom-Json
+    $TestProject = Get-Content -LiteralPath $Project -Raw | ConvertFrom-Json
+    $TestDescriptor.EngineVersion = "$Line.0"
+    $TestProject.EngineAssociation = $Line
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    [IO.File]::WriteAllText($PluginFile, ($TestDescriptor | ConvertTo-Json -Depth 20), $Utf8)
+    [IO.File]::WriteAllText($Project, ($TestProject | ConvertTo-Json -Depth 20), $Utf8)
     Copy-Item -LiteralPath "$PSScriptRoot\..\Source" -Destination $Plugin -Recurse
+    foreach ($Directory in 'Config','Resources','Docs') {
+        $From = Join-Path "$PSScriptRoot\.." $Directory
+        if (Test-Path -LiteralPath $From -PathType Container) {
+            Copy-Item -LiteralPath $From -Destination $Plugin -Recurse
+        }
+    }
     & $Build RmtHostEditor Win64 Development "-Project=$Project" -WaitMutex -NoHotReloadFromIDE -NoXGE -NoUnity -MaxParallelActions=11
     if ($LASTEXITCODE) { throw "Editor build failed ($LASTEXITCODE)" }
     if ($Shipping) {
         & $Build RmtHost Win64 Shipping "-Project=$Project" -WaitMutex -NoXGE -DisableAdaptiveUnity -MaxParallelActions=11
         if ($LASTEXITCODE) { throw "Shipping build failed ($LASTEXITCODE)" }
     }
+    if ($StagedServer) {
+        & "$PSScriptRoot\StageServer.ps1" -ProjectDir $ProjectDir -EngineRoot $EngineRoot
+    }
     if ($Stage -eq 'Build') { return }
 }
 
 if (!(Test-Path -LiteralPath $Project)) { throw "Build a fresh project first with -Stage Build" }
+Assert-RmtHostEngine $Project $EngineRoot
 $Evidence = Join-Path $ProjectDir ('Saved\Verification\' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
 New-Item -ItemType Directory -Path $Evidence -Force | Out-Null
 Write-Host "Logs $Evidence"
@@ -73,6 +96,26 @@ if ($Stage -in 'All','Automation') {
         throw "Automation failed. See $($Automation.Log)"
     }
     Write-Host "$Passed automation tests passed"
+
+    # EditorContext tests cannot run under -game. Give the editor its normal
+    # initialization path, without the multiplayer peers' -NoShaderCompile.
+    $EditorLog = Join-Path $Evidence 'validator.log'
+    $ArgsText = '"' + $Project + '" -NullRHI -NoSound -NoLoadStartupPackages -unattended -NoSplash -nopause -NoCrashDialog -NoLiveCoding -NoLogTimes' +
+        ' -ExecCmds="RepMultiThreads.ValidateSetup,Automation RunTests RepMultiThreads.Editor." -TestExit="Automation Test Queue Empty" -AbsLog="' + $EditorLog + '"'
+    $Validator = Start-Process -FilePath $Editor -ArgumentList $ArgsText -WindowStyle Hidden -PassThru
+    if (!$Validator.WaitForExit($TimeoutSeconds * 1000)) {
+        $Validator.Kill()
+        throw "Editor automation timed out. See $EditorLog"
+    }
+    $Report = Get-Content -LiteralPath $EditorLog -Raw
+    $EditorPassed = [regex]::Matches($Report, 'Test Completed. Result=\{Success\}').Count
+    $Found = [regex]::Match($Report, 'Found (\d+) automation tests').Groups[1].Value
+    if ($Validator.ExitCode -ne 0 -or $EditorPassed -lt 3 -or $EditorPassed -ne [int]$Found -or
+        $Report -notmatch 'LogRepMultiThreadsEditor: Display: RepMultiThreads setup checks passed\.' -or
+        $Report -match 'Result=\{Fail|Fatal error|Assertion failed|Ensure condition failed') {
+        throw "Editor setup validation failed. See $EditorLog"
+    }
+    Write-Host "$EditorPassed editor tests passed. Example configuration validated."
 }
 
 if ($Stage -in 'All','Network') {
@@ -105,11 +148,12 @@ if ($Stage -in 'All','Network') {
     function Wait-RmtNetworkResults {
         # One scan per peer per iteration. Rechecking all logs for each
         # completed client otherwise reads the same large files N² times.
-        $StartupGrace = [DateTime]::UtcNow.AddSeconds(12)
+        # This run checks delivery. Maintain the requested affinity until each
+        # peer finishes, even when the OS restores its mask after connection.
+        # Benchmark.ps1 separately enforces a fixed mask during measurement.
         while ([DateTime]::UtcNow -lt $Deadline) {
             $Complete = $true
             foreach ($Item in $Peers) {
-                if ([DateTime]::UtcNow -lt $StartupGrace) { Set-RmtPeerAffinity $Item }
                 $Text = Get-RmtLogText $Item
                 if ($Item.Process.HasExited -or $Text -match $Failure) {
                     throw "Unexpected failure in $($Item.Name). See $($Item.Log)"
@@ -117,7 +161,10 @@ if ($Stage -in 'All','Network') {
                 $Expected = if ($Item.Name -eq 'server') {
                     "RMT_SMOKE_SERVER_PASS clients=$ClientCount rounds=6\b"
                 } else { 'RMT_SMOKE_CLIENT_PASS rounds=6\b' }
-                if ($Text -notmatch $Expected) { $Complete = $false }
+                if ([string]$Text -notmatch $Expected) {
+                    Set-RmtPeerAffinity $Item
+                    $Complete = $false
+                }
             }
             if ($Complete) { return }
             Start-Sleep -Milliseconds 500
@@ -125,7 +172,9 @@ if ($Stage -in 'All','Network') {
         throw "Timed out waiting for all clients and the dedicated server in $Evidence"
     }
     try {
-        $Server = Start-RmtProcess 'server' ("/Engine/Maps/Entry?MaxPlayers=$ClientCount -server -port=$Port -multihome=$BindAddress" + $Flag.Replace($StopFile, $ServerStopFile))
+        $ServerFlags = $Flag.Replace($StopFile, $ServerStopFile)
+        if ($Reconnect) { $ServerFlags += ' -RmtReconnect' }
+        $Server = Start-RmtProcess 'server' ("/Engine/Maps/Entry?MaxPlayers=$ClientCount -server -port=$Port -multihome=$BindAddress" + $ServerFlags)
         $Peers += $Server
         Wait-RmtMarker $Server 'RMT_SMOKE_SERVER_READY workers=8'
         Wait-RmtMarker $Server "TsRep\.PrimaryListenReady listen_family=$Family"
@@ -135,7 +184,14 @@ if ($Stage -in 'All','Network') {
         if (!$Uncapped -and $ClientCount -gt 5) { $ClientFlags += ' -ini:Engine:[SystemSettings]:t.MaxFPS=30' }
         foreach ($Index in 1..$ClientCount) {
             if ($ClientCount -gt 5 -and $Index -gt 1) { Start-Sleep -Milliseconds 350 }
-            $Peers += Start-RmtProcess "client$Index" ("$ConnectURL -game" + $Flag + $ClientFlags)
+            $Options = "$ConnectURL -game" + $Flag + $ClientFlags
+            if ($Reconnect -and $Index -eq 1) { $Options += " -RmtReconnectURL=$ConnectURL" }
+            $Peers += Start-RmtProcess "client$Index" $Options
+            if ($Reconnect -and $Index -eq 1) {
+                # Leave the first slot to this process until both peers observed the handoff.
+                Wait-RmtMarker $Server 'RMT_SMOKE_RECONNECT_LOGOUT\b'
+                Wait-RmtMarker $Peers[1] 'RMT_SMOKE_RECONNECT_READY\b'
+            }
             if ($Index -gt 8) { Set-RmtPeerAffinity $Peers[$Index - 8] }
         }
         $Clients = $Peers[1..$ClientCount]
@@ -209,11 +265,30 @@ if ($Stage -in 'All','Network') {
     }
 
     $ServerLog = Get-RmtLogText $Server
+    if ($Reconnect) {
+        $FirstLog = Get-RmtLogText $Clients[0]
+        $Login = [regex]::Matches($ServerLog, 'RMT_SMOKE_RECONNECT_WARMUP player=([1-9]\d*)\b')
+        $Logout = [regex]::Matches($ServerLog, 'RMT_SMOKE_RECONNECT_LOGOUT player=([1-9]\d*)\b')
+        $Old = [regex]::Matches($FirstLog, 'RMT_SMOKE_RECONNECT_TRAVEL player=([1-9]\d*) wire=([1-9]\d*)\b')
+        $New = [regex]::Matches($FirstLog, 'RMT_SMOKE_RECONNECT_READY player=([1-9]\d*) wire=([1-9]\d*)\b')
+        if ($Login.Count -ne 1 -or $Logout.Count -ne 1 -or $Old.Count -ne 1 -or $New.Count -ne 1 -or
+            $Login[0].Index -ge $Logout[0].Index -or $Old[0].Index -ge $New[0].Index -or
+            $Login[0].Groups[1].Value -ne $Old[0].Groups[1].Value -or $Logout[0].Groups[1].Value -ne $Old[0].Groups[1].Value -or
+            $PlayerBySlot.ContainsValue($Old[0].Groups[1].Value) -or $WireBySlot.ContainsValue($Old[0].Groups[2].Value) -or
+            $PlayerBySlot[1] -ne $New[0].Groups[1].Value -or $WireBySlot[1] -ne $New[0].Groups[2].Value) {
+            throw "Expected one retired warmup and a fresh session completing all rounds in slot 1. See $Evidence"
+        }
+    }
     $Workers = @{}
     foreach ($Worker in [regex]::Matches($ServerLog, 'RMT_SMOKE_WORKER type=(\w+) id=(\d+) game=(\d+)')) {
         $Workers[$Worker.Groups[1].Value] = $Worker.Groups[2].Value
     }
     $Tiers = 'Tier1','Tier2','Tier3','TierMax'
+    if ($Reconnect -and $ClientCount -lt 4) {
+        # The warmup can advance the tier allocator before the live clients join.
+        $Tiers = @($Tiers | Where-Object { $ServerLog -match "RMT_TRACE_WORKER path=PropertyQueued type=ERepFun_ObjPlayer_$_\b" })
+        if ($Tiers.Count -ne $ClientCount) { throw "Unexpected live tier count after reconnect. See $Evidence" }
+    }
     $TierPlayers = [Collections.Generic.HashSet[string]]::new()
     foreach ($Tier in $Tiers[0..([math]::Min(4,$ClientCount)-1)]) {
         $Type = "ERepFun_ObjPlayer_$Tier"
@@ -245,5 +320,6 @@ if ($Stage -in 'All','Network') {
             throw "Inconsistent or duplicate report in $($Server.Log) - $($Report.Value)"
         }
     }
+    if ($Reconnect) { Write-Host 'Client 1 reconnected in the same process with a new player and wire session.' }
     Write-Host "$Family network passed with 8 server workers, $ClientCount clients and 6 rounds."
 }

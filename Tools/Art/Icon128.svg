@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>RepMultiThreads</title>
+  <defs>
+    <linearGradient id="plate" x2=".7" y2="1">
+      <stop stop-color="#14283c"/>
+      <stop offset="1" stop-color="#050b1c"/>
+    </linearGradient>
+    <linearGradient id="bevel" x2=".6" y2="1">
+      <stop stop-color="#455e73"/>
+      <stop offset="1" stop-color="#1c2a43"/>
+    </linearGradient>
+    <linearGradient id="aqua" x2="1" y2="0">
+      <stop stop-color="#04b5ba"/>
+      <stop offset="1" stop-color="#63ffcf"/>
+    </linearGradient>
+    <linearGradient id="blue" x2="1" y2="0">
+      <stop stop-color="#356dff"/>
+      <stop offset="1" stop-color="#54cbff"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="126" height="126" rx="27" fill="url(#plate)" stroke="url(#bevel)" stroke-width="2"/>
+  <g id="paths" fill="none" stroke-width="11" stroke-linejoin="round">
+    <path stroke="url(#aqua)" d="M16 54 H30 Q34 54 37 51 L56 32 Q59 29 63 29 H86"/>
+    <path stroke="#edf9ff" d="M16 76 H48 Q52 76 55 73 L73 55 Q76 52 80 52 H112"/>
+    <path stroke="url(#blue)" d="M42 99 H65 Q69 99 72 96 L91 77 Q94 74 98 74 H112"/>
+    <circle cx="96" cy="29" r="10.5" stroke="#63ffcf" stroke-width="8"/>
+    <circle cx="32" cy="99" r="10.5" stroke="#3981ff" stroke-width="8"/>
+  </g>
+</svg>
