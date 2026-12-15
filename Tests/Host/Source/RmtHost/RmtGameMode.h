@@ -7,6 +7,32 @@
 #include "TsPlayerControllerBase.h"
 #include "RmtGameMode.generated.h"
 
+// Three wire bytes exercise allocator padding and real all-zero resets.
+USTRUCT()
+struct FRmtProbeState
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	uint16 Value = 0;
+
+	UPROPERTY()
+	uint8 Tag = 0;
+
+	bool NetSerialize(FArchive& Ar, UPackageMap*, bool& bSuccess)
+	{
+		Ar << Value << Tag;
+		bSuccess = !Ar.IsError();
+		return bSuccess;
+	}
+};
+
+template<>
+struct TStructOpsTypeTraits<FRmtProbeState> : TStructOpsTypeTraitsBase2<FRmtProbeState>
+{
+	enum { WithNetSerializer = true };
+};
+
 // Separate from the actor archives. These two values travel through the Variables worker.
 UCLASS()
 class URmtGameInstance : public UTsGameInstanceBase
@@ -56,6 +82,9 @@ public:
 	FString Label;
 
 	UPROPERTY()
+	FRmtProbeState PackedState;
+
+	UPROPERTY()
 	uint16 Code = 0;
 
 	UPROPERTY()
@@ -90,6 +119,9 @@ private:
 	void OnRep_Label() { Notify(LabelCount); }
 
 	UFUNCTION()
+	void OnRep_PackedState() { Notify(PackedStateCount); }
+
+	UFUNCTION()
 	void OnRep_Code() { Notify(CodeCount); }
 
 	UFUNCTION()
@@ -119,6 +151,7 @@ private:
 	int32 StampCount = 0;
 	int32 EnabledCount = 0;
 	int32 LabelCount = 0;
+	int32 PackedStateCount = 0;
 	int32 CodeCount = 0;
 	int32 OwnerCount = 0;
 	int32 ObserverCount = 0;

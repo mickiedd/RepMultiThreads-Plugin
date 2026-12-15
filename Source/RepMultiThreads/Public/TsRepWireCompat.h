@@ -146,8 +146,11 @@ namespace TsRepWireCompat
 	// v3 C2S RPCs and their ACKs carry a non-reused uint32 receipt ID.
 	static constexpr uint64 TsRepFeature_ReliableRPCReceipt32 = 1ull << 4;
 	static constexpr uint64 TsRepFeature_RouterPortAdvertised = 1ull << 5;
+	// Optional live full-packet codec. A v3 peer without the bit keeps the original bunch stream.
+	static constexpr uint64 TsRepFeature_LZ4Bunches = 1ull << 6;
 	static constexpr uint64 TsRepAdvertisedFeatureBits =
-		TsRepRequiredFeatureBits | TsRepFeature_DetailedIncompatibleServerReason | TsRepFeature_OpaquePlayerIdentity | TsRepFeature_ReliableRPCReceipt32;
+		TsRepRequiredFeatureBits | TsRepFeature_DetailedIncompatibleServerReason | TsRepFeature_OpaquePlayerIdentity |
+		TsRepFeature_ReliableRPCReceipt32 | TsRepFeature_LZ4Bunches;
 	static constexpr uint64 TsRepRequiredFeatureBitsV3 =
 		TsRepRequiredFeatureBits | TsRepFeature_OpaquePlayerIdentity | TsRepFeature_ReliableRPCReceipt32;
 	// The first protocol revision whose 64-bit identity field is a server-assigned opaque id.

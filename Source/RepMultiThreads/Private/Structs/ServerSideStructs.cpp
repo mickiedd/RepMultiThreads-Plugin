@@ -64,20 +64,26 @@ FAutoConsoleVariableRef CVarCachedRawDataCleanupIntervalSeconds(
 	);
 
 FServerSideBaseData::FServerSideBaseData(const void* InData, const SIZE_T InDataSize)
+	: DataSize(InDataSize), TimeSeconds(FPlatformTime::Seconds())
 {
-	check(InData)
-	check(Data == nullptr)
-	Data = FMemory::Malloc(InDataSize);
-	INC_MEMORY_STAT_BY(STAT_TsRepThread_Memory8, FMemory::GetAllocSize(Data))
-	FMemory::Memzero(Data, InDataSize);
-	FMemory::Memcpy(Data, InData, InDataSize);
-	DataSize = InDataSize;
-	TimeSeconds = FPlatformTime::Seconds();
+	check(InData || DataSize == 0);
+	Data = InlineData;
+	if (DataSize > sizeof(InlineData))
+	{
+		Data = FMemory::Malloc(DataSize);
+		INC_MEMORY_STAT_BY(STAT_TsRepThread_Memory8, FMemory::GetAllocSize(Data))
+	}
+	if (DataSize) FMemory::Memcpy(Data, InData, DataSize);
+}
+
+SIZE_T FServerSideBaseData::GetPayloadAllocationSize() const
+{
+	return Data && Data != InlineData ? FMemory::GetAllocSize(Data) : 0;
 }
 
 FServerSideBaseData::~FServerSideBaseData()
 {
-	if (Data)
+	if (Data && Data != InlineData)
 	{
 		DEC_MEMORY_STAT_BY(STAT_TsRepThread_Memory8, FMemory::GetAllocSize(Data))
 		FMemory::Free(Data);
@@ -207,11 +213,7 @@ bool FServerSideClientInfo::HasCurrentPrimarySession() const
 
 FServerSideClientInfo::~FServerSideClientInfo()
 {
-	for (const auto& Item : CachedRawData)
-	{
-		delete Item.Value;
-	}
-	CachedRawData.Empty();
+	ClearCachedRawData();
 	for (const auto& Item : CachedDividedPacketData)
 	{
 		delete Item.Value;
@@ -241,6 +243,7 @@ bool FServerSideClientInfo::Reset(
 		// Endpoint generations are session boundaries, even when NAT reuses the exact address.
 		// Never let a replacement primary inherit acceptance, packet ids, or resend payloads.
 		HandshakeStatus.Reset();
+		ClientFeatureBits = 0;
 		ClearCachedRawData();
 		ClearAllCachedDividedPacketData(PlayerUniqueId);
 		ResetPacketId();
@@ -420,15 +423,26 @@ void FServerSideClientInfo::CleanupOverdueCachedRawData(const double InNowSecond
 
 	if (bRemovedAny)
 	{
-		// Drop the swept keys from the order list too, preserving relative order. Without this the
-		// list would keep growing on a client that repeatedly fills partway and goes overdue (the
-		// eviction path only pops keys while the map is at the cap). Single O(N) pass, and this
-		// whole sweep is already O(N) and throttled.
-		CachedRawDataOrder.RemoveAll([this](const uint16 InKey)
-		{
-			return !CachedRawData.Contains(InKey);
-		});
+		CompactCachedRawDataOrder();
 	}
+}
+
+void FServerSideClientInfo::CompactCachedRawDataOrder()
+{
+	int32 Write = 0;
+	for (int32 Read = CachedRawDataHead; Read < CachedRawDataOrder.Num(); ++Read)
+	{
+		const uint16 Id = CachedRawDataOrder[Read];
+		FServerSideData* Entry = CachedRawData.FindRef(Id);
+		if (Entry && Entry->CacheOrderIndex == Read)
+		{
+			Entry->CacheOrderIndex = Write;
+			CachedRawDataOrder[Write++] = Id;
+		}
+	}
+	checkSlow(Write == CachedRawData.Num());
+	CachedRawDataOrder.SetNum(Write, EAllowShrinking::No);
+	CachedRawDataHead = 0;
 }
 
 void FServerSideClientInfo::EnforceCachedRawDataSizeLimit()
@@ -441,21 +455,16 @@ void FServerSideClientInfo::EnforceCachedRawDataSizeLimit()
 
 	// Evict from the front of the insertion-order list until back under the cap. Steady state is a
 	// single eviction per add, but this also drains correctly if the cap is lowered at runtime.
-	int32 FirstLive = 0;
-	while (CachedRawData.Num() >= GCachedRawDataMaxSize && FirstLive < CachedRawDataOrder.Num())
+	while (CachedRawData.Num() >= GCachedRawDataMaxSize && CachedRawDataHead < CachedRawDataOrder.Num())
 	{
-		const uint16 OldestPacketID = CachedRawDataOrder[FirstLive++];
-		if (FServerSideData** Entry = CachedRawData.Find(OldestPacketID))
+		const int32 Index = CachedRawDataHead++;
+		const uint16 Id = CachedRawDataOrder[Index];
+		FServerSideData* Entry = CachedRawData.FindRef(Id);
+		if (Entry && Entry->CacheOrderIndex == Index)
 		{
-			delete *Entry;
-			CachedRawData.Remove(OldestPacketID);
+			delete Entry;
+			CachedRawData.Remove(Id);
 		}
-		// else: already removed by the overdue sweep or replaced by a newer add; just drop the key.
-	}
-
-	if (FirstLive > 0)
-	{
-		CachedRawDataOrder.RemoveAt(0, FirstLive, EAllowShrinking::No);
 	}
 }
 
@@ -470,6 +479,14 @@ void FServerSideClientInfo::AddCachedRawData(
 	const uint32 InWireSchemaGeneration)
 {
 	SCOPE_CYCLE_COUNTER(STAT_TsRepThread_AddCachedRawData);
+
+	if (!EnsureMsgf(InRetryCount <= GRawDataMissingRetryCountLimitation,
+		TEXT("%s PacketId[%d] RetryCount Exceed: %d"), ANSI_TO_TCHAR(__FUNCTION__), InRawDataPacketID, InRetryCount)) return;
+
+	// Copy while the source is still alive, including when replacing a cached payload.
+	auto* Entry = new FServerSideData{
+		0, InRawDataType, InData, InDataSize, InPriority, InRetryCount,
+		false, 0, 0, 0, MoveTemp(InWireSchemaEpoch), InWireSchemaGeneration };
 
 	// Overdue sweep, throttled per-client on wall-clock time.
 	//
@@ -487,28 +504,24 @@ void FServerSideClientInfo::AddCachedRawData(
 		CleanupOverdueCachedRawData(NowSeconds);
 	}
 
-	// Enforce the size limit. O(1) in steady state (evicts from the front of the insertion-order list).
+	// Replacement frees its own slot before the capacity check. An old order
+	// entry cannot evict its successor because their insertion indices differ.
+	FServerSideData* Replaced = nullptr;
+	if (CachedRawData.RemoveAndCopyValue(InRawDataPacketID, Replaced)) delete Replaced;
 	if (GCachedRawDataMaxSize > 0 && CachedRawData.Num() >= GCachedRawDataMaxSize)
 	{
 		EnforceCachedRawDataSizeLimit();
 	}
 
-	// Replace existing entry if present. The stale key is left in CachedRawDataOrder and skipped
-	// when it reaches the front, so the re-added id keeps its (newer) position.
-	if (FServerSideData** Existing = CachedRawData.Find(InRawDataPacketID))
+	// Charge one compaction to a whole batch of dead slots. Count replacements
+	// and schema invalidations as well as the consumed prefix, even without a cap.
+	const int32 Live = CachedRawData.Num();
+	if (CachedRawDataOrder.Num() - Live >= FMath::Max(64, Live))
 	{
-		delete *Existing;
-		CachedRawData.Remove(InRawDataPacketID);
+		CompactCachedRawDataOrder();
 	}
-
-	// Add new entry
-	if (EnsureMsgf(InRetryCount <= GRawDataMissingRetryCountLimitation, TEXT("%s PacketId[%d] RetryCount Exceed: %d"), ANSI_TO_TCHAR(__FUNCTION__), InRawDataPacketID, InRetryCount))
-	{
-		CachedRawData.Add(InRawDataPacketID) = new FServerSideData {
-			0, InRawDataType, InData, InDataSize, InPriority, InRetryCount,
-			false, 0, 0, 0, MoveTemp(InWireSchemaEpoch), InWireSchemaGeneration };
-		CachedRawDataOrder.Add(InRawDataPacketID);
-	}
+	Entry->CacheOrderIndex = CachedRawDataOrder.Add(InRawDataPacketID);
+	CachedRawData.Add(InRawDataPacketID, Entry);
 }
 
 void FServerSideClientInfo::UpdateCachedRawDataRetryCount(const uint16 InRawDataPacketID, const int32 InRetryCount)
@@ -575,6 +588,8 @@ void FServerSideClientInfo::ClearCachedRawData()
 	}
 	CachedRawData.Empty();
 	CachedRawDataOrder.Empty();
+	CachedRawDataHead = 0;
+	LastCachedRawDataCleanupTimeSeconds = 0.0;
 }
 
 int32 FServerSideClientInfo::GetCachedRawDataCount() const
@@ -747,11 +762,7 @@ SIZE_T FServerSideClientInfo::GetMemoryFootprint() const
 		{
 			// Pointer to FServerSideData
 			TotalMemory += sizeof(FServerSideData);
-			// The actual data buffer
-			if (Pair.Value->Data)
-			{
-				TotalMemory += FMemory::GetAllocSize(Pair.Value->Data);
-			}
+			TotalMemory += Pair.Value->GetPayloadAllocationSize();
 		}
 	}
 
@@ -765,11 +776,7 @@ SIZE_T FServerSideClientInfo::GetMemoryFootprint() const
 		{
 			// Pointer to FServerSideDividedPacketData
 			TotalMemory += sizeof(FServerSideDividedPacketData);
-			// The actual data buffer
-			if (Pair.Value->Data)
-			{
-				TotalMemory += FMemory::GetAllocSize(Pair.Value->Data);
-			}
+			TotalMemory += Pair.Value->GetPayloadAllocationSize();
 		}
 	}
 
@@ -853,7 +860,9 @@ FServerConnectionOp::FServerConnectionOp(
 
 FServerRawData::FServerRawData(const EServerRawDataType InRawDataType, const uint64 InObjUniqueID,
                                const void* InRawData, const uint32 InDataSize, const FString& InKey, const ETsNetSerializationParamType InType)
+	: FServerRawData(InRawData, InDataSize, InKey, InType)
 {
+	check(InObjUniqueID > 0);
 	RawDataType = InRawDataType;
 	UniqueID = InObjUniqueID;
 	if (InType == NS_FRepMovement && InRawDataType == EServerRawDataType::DataType_ObjSpecify)
@@ -861,35 +870,25 @@ FServerRawData::FServerRawData(const EServerRawDataType InRawDataType, const uin
 		LocationLifetime = FTsRep::Cache().CaptureObjectLocationLifetime(
 			static_cast<OBJECT_UNIQUE_TYPE>(InObjUniqueID));
 	}
-	check(UniqueID > 0)
-	check(RawData == nullptr)
-	RawData = FMemory::Malloc(InDataSize);
-	INC_MEMORY_STAT_BY(STAT_TsRepThread_Memory1, FMemory::GetAllocSize(RawData))
-	FMemory::Memzero(RawData, InDataSize);
-	FMemory::Memcpy(RawData, InRawData, InDataSize);
-	DataSize = InDataSize;
-	Key = InKey;
-	Type = InType;
 }
 
 FServerRawData::FServerRawData(const void* InRawData, const uint32 InDataSize, const FString& InKey,
 	const ETsNetSerializationParamType InType)
+	: RawDataType(EServerRawDataType::DataType_Global), UniqueID(0), DataSize(InDataSize), Key(InKey), Type(InType)
 {
-	RawDataType = EServerRawDataType::DataType_Global;
-	UniqueID = 0;
-	check(RawData == nullptr)
-	RawData = FMemory::Malloc(InDataSize);
-	INC_MEMORY_STAT_BY(STAT_TsRepThread_Memory1, FMemory::GetAllocSize(RawData))
-	FMemory::Memzero(RawData, InDataSize);
-	FMemory::Memcpy(RawData, InRawData, InDataSize);
-	DataSize = InDataSize;
-	Key = InKey;
-	Type = InType;
+	check(InRawData || DataSize == 0);
+	RawData = InlineData;
+	if (DataSize > sizeof(InlineData))
+	{
+		RawData = FMemory::Malloc(DataSize);
+		INC_MEMORY_STAT_BY(STAT_TsRepThread_Memory1, FMemory::GetAllocSize(RawData))
+	}
+	if (DataSize) FMemory::Memcpy(RawData, InRawData, DataSize);
 }
 
 FServerRawData::~FServerRawData()
 {
-	if (RawData)
+	if (RawData && RawData != InlineData)
 	{
 		DEC_MEMORY_STAT_BY(STAT_TsRepThread_Memory1, FMemory::GetAllocSize(RawData))
 		FMemory::Free(RawData);
@@ -1197,11 +1196,7 @@ SIZE_T FServerSideReplayClientInfo::GetMemoryFootprint() const
 			{
 				// Struct itself
 				TotalMemory += sizeof(FServerSideBaseData);
-				// The actual data buffer
-				if (BaseData->Data)
-				{
-					TotalMemory += FMemory::GetAllocSize(BaseData->Data);
-				}
+				TotalMemory += BaseData->GetPayloadAllocationSize();
 			}
 		}
 	}

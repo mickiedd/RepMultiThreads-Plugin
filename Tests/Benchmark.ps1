@@ -11,6 +11,7 @@ param(
     [ValidateRange(1, 1000)] [int] $Repeats = 1,
     [int] $Seed = 1,
     [switch] $DisableFrequencyLimit,
+    [switch] $DisableCompression,
     [ValidateRange(1,4095)] [int] $SetupBatch = 8,
     [ValidateRange(1024, 55535)] [int] $Port = 18771,
     [ValidateRange(1024, 65535)] [int] $RouterPort = 18772,
@@ -63,6 +64,7 @@ $Processors = Get-CimInstance -ClassName Win32_Processor
     Seed = $Seed
     SetupBatch = $SetupBatch
     DisableFrequencyLimit = $DisableFrequencyLimit.IsPresent
+    DisableCompression = $DisableCompression.IsPresent
 } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Root 'system.json') -Encoding UTF8
 
 # The engine requires the section name on each individual config override.
@@ -85,6 +87,9 @@ function Start-RmtBenchPeer([string] $Name, [string] $Options) {
     if ($Mode -eq 'WorkersTick') { $Arguments += ' -ini:Engine:[SystemSettings]:tsrep.MaxTsPendingTickRate=0' }
     if ($DisableFrequencyLimit -and $Mode -ne 'Native') {
         $Arguments += ' -ini:Engine:[SystemSettings]:tsrep.IsReplicationFrequencyLimitationEnabled=0'
+    }
+    if ($DisableCompression -and $Mode -ne 'Native') {
+        $Arguments += ' -ini:Engine:[SystemSettings]:tsrep.PacketCompression=0'
     }
     $Process = Start-Process -FilePath $Editor -ArgumentList $Arguments -WindowStyle Hidden -PassThru
     return [pscustomobject]@{ Name = $Name; Process = $Process; Log = $Log }

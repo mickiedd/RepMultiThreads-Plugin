@@ -602,6 +602,12 @@ uint32 FTsRepRouterRunnable::Run()
 					LordInitRouterSocket();
 				}
 			}
+			// Submit each bounded batch before receiving. When this process owns
+			// the public port its loopback packets can pass validation and reach
+			// the client scheduler in this tick, without waiting another 10 ms.
+			// Keep registration first and drain each queue only once per tick.
+			ProcessLordPortRegistration();
+			ProcessUniversalDataTransfers();
 			if (bLord)
 			{
 				// Is Lord.
@@ -2051,12 +2057,6 @@ void FTsRepRouterRunnable::SlaveTick()
 	SET_DWORD_STAT(STAT_TsRepRouter_ClientQueuePayloadBytes, static_cast<uint32>(FMath::Clamp<int64>(
 		PendingClientMessageBytes.Load(), 0, MAX_uint32)));
 	SET_DWORD_STAT(STAT_TsRepRouter_ClientAddressCacheEntries, ClientBandwidthTrackers.Num());
-
-    // Handle Lord port registration
-    ProcessLordPortRegistration();
-
-    // Process universal data transfers
-    ProcessUniversalDataTransfers();
 
     // Update Lord status cache
     UpdateLordStatusCache();

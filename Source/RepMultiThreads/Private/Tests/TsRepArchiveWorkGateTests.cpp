@@ -141,23 +141,25 @@ bool FTsRepArchiveWorkGate_DeferredChangeAge::RunTest(const FString&)
 {
 	FChangeListData State;
 	State.Add(true);
-	// A fixed timestamp distinguishes retaining the original wait from
-	// sampling the clock again, even when every transition runs in one tick.
-	constexpr double FirstChangeTime = -1.0;
-	State.ChangedTimeList[0] = FirstChangeTime;
+	TestFalse(TEXT("Initial state is immediately eligible"), State.ShouldDefer(0, 0.01, 1.f, .5f));
+	TestTrue(TEXT("Zero factor suppresses an initial update"), State.ShouldDefer(0, 0.01, 0.f, .5f));
+	State.MarkSerialized(0, 3.0);
+	State.Set(0, true);
 	for (int32 Update = 0; Update < 3; ++Update)
 	{
 		State.MoveChangedToPending(0);
 		State.Set(0, true);
-		TestEqual(TEXT("Updating a deferred value preserves its age"), State.ChangedTimeList[0], FirstChangeTime);
+		TestTrue(TEXT("The minimum interval is preserved"), State.ShouldDefer(0, 3.49, 1.f, .5f));
 		TestTrue(TEXT("The newest value is eligible for evaluation"), State.HasChanged() && !State.HasPendingChange());
 	}
 	State.MoveChangedToPending(0);
 	State.ReactivatePendingChange(0);
-	TestEqual(TEXT("Reactivation preserves the original timestamp"), State.ChangedTimeList[0], FirstChangeTime);
-	State.Set(0, false);
+	TestFalse(TEXT("Continuous writes do not postpone delivery"), State.ShouldDefer(0, 3.5, 1.f, .5f));
+	TestTrue(TEXT("A lower factor still extends the interval"), State.ShouldDefer(0, 3.5, .5f, .5f));
+	State.MarkSerialized(0, 3.5);
 	State.Set(0, true);
-	TestTrue(TEXT("The first change after clearing starts a new wait"), State.ChangedTimeList[0] > FirstChangeTime);
+	TestTrue(TEXT("Successful output starts the next interval"), State.ShouldDefer(0, 3.51, 1.f, .5f));
+	TestFalse(TEXT("A 10 Hz update is eligible in its first worker pass"), State.ShouldDefer(0, 3.6, 1.f, .01f));
 	TestTrue(TEXT("Tracked counts remain accurate"), State.TrackedCountsMatchBitArraysForTest());
 	return true;
 }

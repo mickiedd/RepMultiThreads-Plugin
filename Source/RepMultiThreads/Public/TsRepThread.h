@@ -10,6 +10,7 @@
 #include "IPAddress.h"
 #include "TsRepRPCArchive.h"
 #include "Containers/LockFreeList.h"
+#include "HAL/Event.h"
 #include "HAL/PlatformAtomics.h"
 #include "HAL/Runnable.h"
 #include "HAL/ThreadManager.h"
@@ -1043,6 +1044,8 @@ public:
 	FString ToString() const;
 	// Published by the driver after the worker registry is ready. Zero pauses work.
 	static TAtomic<int32> DriverTickRate;
+	// Called once on the game thread after enqueuing comparison and relevancy updates.
+	static void PublishServerFrame(uint64 Frame);
 	uint32 GetWorkerThreadId() const { return CachedThreadId.Load(); }
 	bool IsRunning() const
 	{
@@ -1178,7 +1181,7 @@ public:
 		const PLAYER_UNIQUE_TYPE InPlayerUniqueId, const FTsRepNetGUIDPairData& InObjGUIDPairData,
 		const OBJECT_UNIQUE_TYPE InObjectUniqueId = 0, bool bIgnoreLOD = false,
 		bool bUsePreparedWrite = false, ETsRepArchivePushOutcome* OutPushOutcome = nullptr,
-		uint64* OutPreparationCycles = nullptr);
+		uint64* OutPreparationCycles = nullptr, FTsRepWriteBatch* Batch = nullptr);
 	void ServerTickObjPlayerTsRepArchive();
 
 	// Send ServerPRC Message
@@ -1252,6 +1255,7 @@ private:
 	friend class FTsRepClientLostProofProductionRetryTest;
 	friend class FTsRepClientIPv6GateStartupTest;
 	friend class FTsRepClientDatagramLossRecoveryTest;
+	friend class FTsRepPacketCompressionReceiveTest;
 	friend class FTsRepClientRPCReceiveDedupTest;
 	friend class FTsRepClientBufferedEndpointChallengeTest;
 	friend class FTsRepServerReliableRPCWindowTest;
@@ -1285,6 +1289,7 @@ private:
 	bool IsTriggerInRange(ETsRepFunType InTypeStart, ETsRepFunType InTypeEnd) const;
 	void DoEnableTrigger(ETsRepFunType InType, bool bEnabled);
 
+	FEventRef WorkerWake;
 	double CachedLastTickTimeSeconds = 0;
 	// Throttle for the [CandidateProfile] summary in ServerTickObjPlayerTsRepArchive
 	// (tsrep.ObjPlayerCandidateProfile.*). Per-runnable so each tier thread logs on its own cadence.
@@ -1326,7 +1331,8 @@ private:
 	bool CreateClientSocket(const FTsRepEndpointKey& Endpoint, uint64 UniquePlayerId,
 		uint64 AdmissionGeneration, uint64 PrimarySessionToken, uint64 WireSessionId,
 		uint64 ExpectedPreviousGeneration = 0,
-		uint64 ExpectedPreviousPrimarySessionToken = 0);
+		uint64 ExpectedPreviousPrimarySessionToken = 0,
+		uint64 ClientFeatureBits = 0);
 	void DrainDeferredEndpointPublications();
 	static void ResetPortValidationAdmissionRuntime();
 	//void ClearBroadcastClientsObjRelevancy(uint64 InCurrentFrameCounter) const;
@@ -1446,6 +1452,7 @@ private:
 		uint64 WireSessionId = 0;
 		uint64 PreviousGeneration = 0;
 		uint64 PreviousPrimarySessionToken = 0;
+		uint64 ClientFeatureBits = 0;
 	};
 	static constexpr int32 MaxDeferredEndpointPublications = 256;
 	TMap<PLAYER_UNIQUE_TYPE, FDeferredEndpointPublication> DeferredEndpointPublications;
@@ -1604,6 +1611,11 @@ private:
 	}
 	void TraceWorkerPath(EWorkerTracePath Path, uint64 PlayerId) const;
 	mutable uint8 PendingWorkerTracePaths = 0;
+	// Written and reported by the sender worker only, before router admission.
+	uint64 LiveFullPacketCount = 0;
+	uint64 CompressedFullPacketCount = 0;
+	uint64 FullPayloadBytesBefore = 0;
+	uint64 FullPayloadBytesAfter = 0;
 #endif
 
 	// Client-side packet ID manager for missing packet detection
@@ -1847,6 +1859,9 @@ private:
 
 	// Client Profile
 	FTsRepClientProfileInfo ClientProfileInfo;
+	FCriticalSection ReceivedRecordMutex;
+	TMap<FString, uint64> ReceivedRecordCounts;
+	bool bReceivedRecordsDirty = false;
 
 	// 上次成功上报到服务端时各计数器的快照。delta = current - snapshot。
 	// 仅在 ClientSendReliabilityReport 内读写，不需要同步。

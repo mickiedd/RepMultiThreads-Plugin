@@ -175,6 +175,35 @@ bool FTsRepRunnable::Init()
 	return true;
 }
 
+void FTsRepRunnable::PublishServerFrame(uint64 Frame)
+{
+	check(IsInGameThread());
+	// Publish only once the frame's producers have finished. A worker that wakes
+	// during comparison must not consume the new frame before its inputs arrive.
+	FTsRep::Cache().GFrameCounter.Store(Frame);
+	FTsRepThread& Workers = FTsRep::Thread();
+	for (const auto Type : { ERepFun_Main, ERepFun_Variables, ERepFun_RPCs, ERepFun_ObjPlayer_Tier1,
+		ERepFun_ObjPlayer_Tier2, ERepFun_ObjPlayer_Tier3, ERepFun_ObjPlayer_TierMax })
+	{
+		// Only read the queues' atomic counters here. Maintenance, retries and
+		// socket polling still run on a bounded timer when no input arrives.
+		if (FTsRepRunnable* Worker = Workers.Get(Type))
+		{
+			if (Worker->PendingRawDataList.Num() || Worker->PendingObjClientRPCDataList.Num() ||
+				Worker->PendingClientRPCDataList.Num() || Worker->PendingObjNetMulticastRPCDataList.Num() ||
+				Worker->PendingObjSimulatedNetMulticastRPCDataList.Num() || Worker->PendingTsRepArchiveList.Num() ||
+				Worker->PendingToResendObjectPropertiesList.Num() || Worker->PendingToResendObjectsPropertiesList.Num())
+			{
+				Worker->WorkerWake->Trigger();
+			}
+		}
+		if (Workers.Num() == 1)
+		{
+			break; // All triggers share Main.
+		}
+	}
+}
+
 uint32 FTsRepRunnable::Run()
 {
 	double PreviousTick = 0.0;
@@ -186,7 +215,7 @@ uint32 FTsRepRunnable::Run()
 		if (NetServerMaxTickRate <= 0)
 		{
 			PreviousTick = 0.0;
-			FPlatformProcess::Sleep(0.01f);
+			WorkerWake->Wait(10);
 			continue;
 		}
 
@@ -209,13 +238,22 @@ uint32 FTsRepRunnable::Run()
 		// rather than a fixed millisecond count (see TickReliabilityCostProfile).
 		const double TickPeriod = 1.0 / NetServerMaxTickRate;
 		TickReliabilityCostProfile(CostTime * 1000.0, TickPeriod * 1000.0);
-		const double SleepTime = FMath::Clamp(TickPeriod - CostTime, 0.0, FMath::Max(0.0, static_cast<double>(GMaxTsRepTickRate)));
+		double SleepTime = FMath::Clamp(TickPeriod - CostTime, 0.0, FMath::Max(0.0, static_cast<double>(GMaxTsRepTickRate)));
 
 		SCOPE_CYCLE_COUNTER(STAT_TsRepThread_Tick_Wait)
 
-		// Keep each drain bounded, but yield only briefly while a burst still
-		// has serialized records waiting for the next turn of the Main worker.
-		FPlatformProcess::Sleep(HasQueuedClientSends() ? FMath::Min(SleepTime, 0.001) : SleepTime);
+		// Avoid paying another full poll period if the next serialization
+		// deadline falls between polls. The event also interrupts this wait.
+		if (IsRunningDedicatedServer() && GMaxTsPendingTickRate > 0.0f)
+		{
+			const double Remaining = CachedLastTickTimeSeconds + GMaxTsPendingTickRate - (StartTime + CostTime);
+			if (Remaining > 0.0)
+			{
+				SleepTime = FMath::Min(SleepTime, Remaining);
+			}
+		}
+		const int32 WaitMs = HasQueuedClientSends() ? 1 : FMath::Max(1, FMath::CeilToInt32(SleepTime * 1000.0));
+		WorkerWake->Wait(static_cast<uint32>(WaitMs));
 	}
 	DoStop();
 	return 0;
@@ -224,7 +262,8 @@ uint32 FTsRepRunnable::Run()
 void FTsRepRunnable::Stop()
 {
 	bRunning.AtomicSet(false);
-    PendingToSentDataList.Close();
+	PendingToSentDataList.Close();
+	WorkerWake->Trigger();
 }
 
 void FTsRepRunnable::Tick(const float DeltaTimeSeconds)
@@ -249,12 +288,13 @@ void FTsRepRunnable::Tick(const float DeltaTimeSeconds)
 
 	const double StartTimeSeconds = FPlatformTime::Seconds();
 	const double TimeSecondsDelta = StartTimeSeconds - CachedLastTickTimeSeconds;
-	const bool bShouldForceTickNow = TimeSecondsDelta > GMaxTsRepTickMinimalRate;
-	bool bShouldUpdateRelevancies = FTsRep::Cache().GFrameCounter != CachedFrameCounter;
-	bool bShouldTickPending = (TimeSecondsDelta > GMaxTsPendingTickRate && bShouldUpdateRelevancies) || bShouldForceTickNow;
+	const uint64 PublishedFrame = FTsRep::Cache().GFrameCounter.Load();
+	const bool bShouldForceTickNow = TimeSecondsDelta >= GMaxTsRepTickMinimalRate;
+	bool bShouldTickPending = TimeSecondsDelta >= GMaxTsPendingTickRate &&
+		(PublishedFrame != CachedFrameCounter || bShouldForceTickNow);
 	if (bShouldTickPending)
 	{
-		CachedFrameCounter = FTsRep::Cache().GFrameCounter;
+		CachedFrameCounter = PublishedFrame;
 		CachedLastTickTimeSeconds = StartTimeSeconds;
 	}
 
@@ -286,12 +326,6 @@ void FTsRepRunnable::Tick(const float DeltaTimeSeconds)
 		ServerTickClientSockets();
 
 		SCOPE_CYCLE_COUNTER(STAT_TsRepThread_Tick2);
-
-		/*
-		if (bShouldUpdateRelevancies)
-		{
-			ServerTickClearingRelevancy(FTsRep::Cache().GFrameCounter);
-		}*/
 
 		// Frame counter management
 		if (bShouldTickPending)
@@ -420,6 +454,13 @@ void FTsRepRunnable::Tick(const float DeltaTimeSeconds)
 			ServerTickSendingUniversalData();
 			// Flush any NetLag-deferred full packets whose release time has arrived.
 			FlushNetLagServerDeferredQueue();
+			// Signal at the end of a serializer batch, never per property or
+			// player. Main keeps its normal per-peer fairness and drain limits.
+			if (FTsRepRunnable* Main = FTsRep::Thread().Get(ERepFun_Main);
+				Main && Main != this && Main->PendingToSentDataList.Num() != 0)
+			{
+				Main->WorkerWake->Trigger();
+			}
 		}
 		else if (HasQueuedClientSends())
 		{
@@ -517,7 +558,19 @@ void FTsRepRunnable::Tick(const float DeltaTimeSeconds)
             // they ride the snapshot below into the game-thread-visible cache.
             UpdateBandwidthRates(FPlatformTime::Seconds());
 
-            // Stat info
+            if (GIsTsRepThreadStatEnabled)
+            {
+                FScopeLock Lock(&ReceivedRecordMutex);
+                if (bReceivedRecordsDirty)
+                {
+                    ClientProfileInfo.ReceivedRecord.Reset();
+                    for (const auto& Entry : ReceivedRecordCounts)
+                    {
+                        ClientProfileInfo.ReceivedRecord.Appendf(TEXT("%s(%llu),"), *Entry.Key, Entry.Value);
+                    }
+                    bReceivedRecordsDirty = false;
+                }
+            }
             FTsRep::Cache().ClientProfileInfo_GameThread = ClientProfileInfo;
 
             // Drain client-side bandwidth records into the game-thread cache for the client WS server.
@@ -605,13 +658,12 @@ bool FTsRepRunnable::IsTriggerEnabled(const ETsRepFunType InType) const
 		return true;
 	}
 
-	// If not directly enabled, check if any parent trigger is enabled
-	TArray<ETsRepFunType> Ancestors;
-	FTsRepTriggerHierarchy::GetAllAncestors(InType, Ancestors);
-
-	for (ETsRepFunType ParentType : Ancestors)
+	// Hot path in both producer and socket workers. Follow the immutable
+	// parent chain directly instead of allocating a list for every query.
+	for (const ETsRepFunType* Parent = FTsRepTriggerHierarchy::ParentMap.Find(InType);
+		Parent; Parent = FTsRepTriggerHierarchy::ParentMap.Find(*Parent))
 	{
-		if (FunTriggers.IsValidIndex(ParentType) && FunTriggers[ParentType])
+		if (FunTriggers.IsValidIndex(*Parent) && FunTriggers[*Parent])
 		{
 			return true;
 		}
@@ -634,22 +686,9 @@ bool FTsRepRunnable::IsTriggerInRange(const ETsRepFunType InTypeStart, const ETs
 	// First check the direct range
 	for (int32 i = static_cast<int32>(InTypeStart); i <= EndIndex; i++)
 	{
-		// Check if directly enabled
-		if (FunTriggers[i])
+		if (IsTriggerEnabled(static_cast<ETsRepFunType>(i)))
 		{
 			return true;
-		}
-
-		// Check if enabled through hierarchy
-		TArray<ETsRepFunType> Ancestors;
-		FTsRepTriggerHierarchy::GetAllAncestors(static_cast<ETsRepFunType>(i), Ancestors);
-
-		for (ETsRepFunType ParentType : Ancestors)
-		{
-			if (FunTriggers.IsValidIndex(ParentType) && FunTriggers[ParentType])
-			{
-				return true;
-			}
 		}
 	}
 
@@ -726,6 +765,15 @@ void FTsRepRunnable::DoEnableTrigger(const ETsRepFunType InType, const bool bEna
 
 void FTsRepRunnable::DoStop()
 {
+#if UE_BUILD_DEVELOPMENT
+	if (LiveFullPacketCount)
+	{
+		UE_LOG(LogTsRepThread, Display,
+			TEXT("RMT_PACKET_COMPRESSION packets=%llu compressed=%llu before=%llu after=%llu"),
+			LiveFullPacketCount, CompressedFullPacketCount, FullPayloadBytesBefore, FullPayloadBytesAfter);
+		LiveFullPacketCount = 0;
+	}
+#endif
 	// The client reassembly manager and receipt tracker are shared process
 	// state. Dedicated workers must never concurrently reset these objects.
 	if (!IsRunningDedicatedServer())

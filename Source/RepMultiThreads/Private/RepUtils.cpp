@@ -6,6 +6,7 @@
 #include "TsRepArchive.h"
 // FTsRepReader_BunchData / EServerRawDataType for the wire-trace DescribeDatagram helper.
 #include "TsRepProtocal.h"
+#include "TsRepPacketCompression.h"
 #include "TsRepWireCompat.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerState.h"
@@ -1761,8 +1762,13 @@ FString FTsRepUtils::DescribeDatagram(const void* InData, const SIZE_T InSize, c
 		{
 			Out.Append(TEXT(" [FULL NoCRC"));
 		}
+		const bool bCompressed = TsRepPacketCompression::IsEncoded(Reader.GetCurrentData(), Reader.GetSizeLeft());
+		if (bCompressed)
+		{
+			Out.Append(FString::Printf(TEXT(" LZ4Bytes=%llu"), static_cast<uint64>(Reader.GetSizeLeft())));
+		}
 		int32 BunchIdx = 0;
-		while (Reader.GetSizeLeft() > 0)
+		while (!bCompressed && Reader.GetSizeLeft() > 0)
 		{
 			EServerRawDataType RawDataType;
 			uint16 BunchDataSize = 0;
@@ -3369,30 +3375,13 @@ float FTsRepPlatformUtils::GetCurrentProcessPeakMemoryUsageMB()
 
 void FTsRepStatUtils::UpdateReceivedRecordCount(const FString& MessageType)
 {
-	FTsRepRunnable* Main = FTsRep::Thread()[ERepFun_Main];
-	if (!Main) return;
-	FString& ReceivedRecord = Main->ClientProfileInfo.ReceivedRecord;
-	if (!ReceivedRecord.Contains(MessageType))
+	if (!GIsTsRepThreadStatEnabled) return;
+	if (FTsRepRunnable* Main = FTsRep::Thread().Get(ERepFun_Main))
 	{
-		ReceivedRecord += FString::Printf(TEXT("%s(1),"), *MessageType);
-	}
-	else
-	{
-		// Extract the current count from the string
-		FRegexPattern CountPattern(FString::Printf(TEXT("%s\\((\\d+)\\)"), *MessageType));
-		FRegexMatcher CountMatcher(CountPattern, ReceivedRecord);
-
-		if (CountMatcher.FindNext())
-		{
-			// Get the current count value and increment it
-			const FString CountStr = CountMatcher.GetCaptureGroup(1);
-			const int32 CurrentCount = FCString::Atoi(*CountStr);
-			const int32 NewCount = CurrentCount + 1;
-
-			// Replace MessageType(n) with MessageType(n+1)
-			const FString OldCountStr = FString::Printf(TEXT("%s(%s)"), *MessageType, *CountStr);
-			const FString NewCountStr = FString::Printf(TEXT("%s(%d)"), *MessageType, NewCount);
-			ReceivedRecord.ReplaceInline(*OldCountStr, *NewCountStr);
-		}
+		// Both the game connection and receive worker report here. Only the
+		// receive worker formats the label counts when publishing its snapshot.
+		FScopeLock Lock(&Main->ReceivedRecordMutex);
+		++Main->ReceivedRecordCounts.FindOrAdd(MessageType);
+		Main->bReceivedRecordsDirty = true;
 	}
 }

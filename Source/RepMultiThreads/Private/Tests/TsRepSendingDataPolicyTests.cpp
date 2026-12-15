@@ -8,6 +8,114 @@
 #include "TsRepProtocal.h"
 #include "TsRepRouterQueuePolicy.h"
 
+extern int32 GCachedRawDataMaxSize;
+extern float GCachedRawDataCleanupIntervalSeconds;
+extern float GServerSideDataOverdueTimeSeconds;
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FTsRepSendingDataPolicy_PayloadStorage,
+	"RepMultiThreads.SendingDataPolicy.PayloadStorage",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FTsRepSendingDataPolicy_PayloadStorage::RunTest(const FString&)
+{
+	constexpr auto Type = EServerRawDataType::DataType_ObjSpecify;
+	uint8 Bytes[65];
+	FMemory::Memset(Bytes, 0x6b, sizeof(Bytes));
+	FServerSideData Small(1, Type, Bytes, 64, 0);
+	FServerSideDividedPacketData Large(Bytes, 65, 0);
+	FServerRawData Struct(Bytes, sizeof(Bytes), TEXT("Value"), NS_UStruct);
+	FServerRawData Empty(nullptr, 0, TEXT("Label"), NS_String);
+	Bytes[0] = 0;
+	TestEqual(TEXT("A 64-byte packet is inline"), Small.GetPayloadAllocationSize(), SIZE_T(0));
+	TestTrue(TEXT("Larger packets own a heap buffer"), Large.GetPayloadAllocationSize() >= 65);
+	TestTrue(TEXT("Both packet sizes preserve independent copies"),
+		static_cast<uint8*>(Small.Data)[0] == 0x6b && static_cast<uint8*>(Large.Data)[0] == 0x6b);
+	TestTrue(TEXT("Raw buffer owns the full source"),
+		static_cast<uint8*>(Struct.RawData)[0] == 0x6b && static_cast<uint8*>(Struct.RawData)[64] == 0x6b);
+	TestEqual(TEXT("Empty string stays empty"), Empty.DataSize, uint32(0));
+
+	double Value = 42.5;
+	FServerRawData ObjectValue(Type, 123, &Value, sizeof(Value), TEXT("Value"), NS_Number);
+	FServerRawData GlobalValue(&Value, sizeof(Value), TEXT("Value"), NS_Number);
+	Value = 0;
+	for (const auto* Raw : {&ObjectValue, &GlobalValue})
+	{
+		const UPTRINT Address = reinterpret_cast<UPTRINT>(Raw->RawData);
+		TestTrue(TEXT("Scalar is aligned and stored inside its queue entry"),
+			Address % alignof(double) == 0 && Address - reinterpret_cast<UPTRINT>(Raw) <= sizeof(*Raw) - sizeof(double));
+		TestEqual(TEXT("Scalar snapshot survives source mutation"), *static_cast<double*>(Raw->RawData), 42.5);
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FTsRepSendingDataPolicy_RawCacheOrder,
+	"RepMultiThreads.SendingDataPolicy.RawCacheOrder",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FTsRepSendingDataPolicy_RawCacheOrder::RunTest(const FString&)
+{
+	const TGuardValue<int32> Limit(GCachedRawDataMaxSize, 3);
+	const TGuardValue<float> Sweep(GCachedRawDataCleanupIntervalSeconds, 3600.f);
+	constexpr auto Type = EServerRawDataType::DataType_ObjSpecify_Reliable;
+	FServerSideClientInfo Client(1, 42);
+	FTsRepEndpointKey Endpoint;
+	if (!TestTrue(TEXT("Initial route"), FTsRepEndpointKey::Parse(TEXT("127.0.0.1"), 7777, Endpoint, true) &&
+		Client.Reset(Endpoint, 1, 100))) return false;
+	auto Add = [&](uint16 Id, uint8 Byte = 1)
+	{
+		Client.AddCachedRawData(Type, Id, &Byte, sizeof(Byte));
+	};
+	auto Fetch = [&](uint16 Id)
+	{
+		EServerRawDataType RawType;
+		SIZE_T Size;
+		int32 Retry;
+		return Client.FetchCachedRawData(RawType, Id, Size, Retry);
+	};
+
+	Add(1); Add(2); Add(3); Add(2, 42);
+	TestTrue(TEXT("Replacing an ID at the cap keeps the oldest unrelated entry"), Client.CachedRawData.Contains(1));
+	Add(4); Add(5);
+	TestTrue(TEXT("Eviction skips the stale order slot and preserves the replacement"),
+		Fetch(2) == TArray<uint8>{42} && !Client.CachedRawData.Contains(1) && !Client.CachedRawData.Contains(3));
+	for (int32 Index = 0; Index < 300; ++Index) Add(2);
+	TestTrue(TEXT("Repeated replacement compacts stale slots"), Client.CachedRawDataOrder.Num() <= 67);
+	Add(6);
+	TestTrue(TEXT("Compaction keeps FIFO order"), !Client.CachedRawData.Contains(4) && Client.CachedRawData.Contains(5));
+	TestTrue(TEXT("Memory footprint includes cached packet storage"),
+		Client.GetMemoryFootprint() >= sizeof(Client) + 3 * sizeof(FServerSideData));
+
+	TestTrue(TEXT("Replacing a primary resets the cache"), Client.Reset(Endpoint, 2, 101));
+	TestTrue(TEXT("Reset clears entries and order"), Client.CachedRawData.IsEmpty() && Client.CachedRawDataOrder.IsEmpty());
+	const auto Epoch = MakeShared<FTsRepWireSchemaEpoch, ESPMode::ThreadSafe>();
+	const uint8 Byte = 7;
+	Client.AddCachedRawData(Type, 7, &Byte, 1, 0, 0, Epoch, Epoch->GetGeneration());
+	Add(8); Add(9);
+	Epoch->Advance();
+	TestTrue(TEXT("Stale schema drops the old payload"), Fetch(7).IsEmpty());
+	Add(7, 17); Add(10);
+	TestTrue(TEXT("Schema invalidation cannot evict a reused ID"),
+		Fetch(7) == TArray<uint8>{17} && !Client.CachedRawData.Contains(8));
+	{
+		const TGuardValue<float> SweepEveryAdd(GCachedRawDataCleanupIntervalSeconds, 0.f);
+		const TGuardValue<float> ExpireAll(GServerSideDataOverdueTimeSeconds, -1.f);
+		Add(11);
+	}
+	TestTrue(TEXT("Overdue sweep compacts from a nonzero head"),
+		Client.GetCachedRawDataCount() == 1 && Client.CachedRawDataOrder.Num() == 1 && Client.CachedRawData.Contains(11));
+	for (uint16 Id = 12; Id <= 300; ++Id) Add(Id);
+	TestTrue(TEXT("Repeated eviction preserves the newest entries and bounds order storage"),
+		Client.GetCachedRawDataCount() == 3 && Client.CachedRawData.Contains(298) && Client.CachedRawData.Contains(300)
+		&& Client.CachedRawDataOrder.Num() <= 67);
+	Client.ClearCachedRawData();
+	Add(1); Add(2); Add(3); Add(4);
+	TestTrue(TEXT("Explicit clear resets the eviction cursor"),
+		Client.GetCachedRawDataCount() == 3 && !Client.CachedRawData.Contains(1) && Client.CachedRawData.Contains(2));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FTsRepSendingDataPolicy_PromotionOwnership,
 	"RepMultiThreads.SendingDataPolicy.PromotionOwnership",

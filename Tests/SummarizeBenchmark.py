@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import math
+import re
 from pathlib import Path
 from statistics import median
 
@@ -139,6 +140,38 @@ def write_csv(path, rows):
             writer.writerow({k: round(v, 6) if isinstance(v, float) else v for k, v in row.items()})
 
 
+def worker_diagnostics(folders, loads, config):
+    cycles, packets = [], []
+    for folder in folders:
+        mode, pair = folder.name.rsplit("-", 1)
+        path = folder / "server.log"
+        if mode == "Native" or not path.is_file():
+            continue
+        log = path.read_text(encoding="utf-8-sig", errors="replace")
+        samples = re.findall(r"RMT_BENCH_MCYCLES_S main=([\d.]+) properties=([\d.]+) "
+                             r"rpc=([\d.]+) variables_profile=([\d.]+)", log)
+        if samples:
+            require(len(samples) == len(loads), f"{path} incomplete per-worker CPU measurements")
+            for i, (actors, sample) in enumerate(zip(loads, samples), 1):
+                main, properties, rpc, other = map(float, sample)
+                cycles.append(dict(mode=mode, pair=pair, phase=i, actors=actors,
+                                   main_mcycles_s=main, properties_mcycles_s=properties,
+                                   rpc_mcycles_s=rpc, variables_profile_mcycles_s=other))
+        totals = re.findall(r"RMT_PACKET_COMPRESSION packets=(\d+) compressed=(\d+) "
+                            r"before=(\d+) after=(\d+)", log)
+        if totals:
+            require(len(totals) == 1, f"{path} multiple packet totals")
+            count, compressed, before, after = map(int, totals[0])
+            require(0 < after <= before and compressed <= count and
+                    before - after >= 16 * compressed and
+                    (compressed > 0 or before == after), f"{path} invalid compression totals")
+            require(not config.get("DisableCompression") or not compressed,
+                    f"{path} compression was active during the uncompressed run")
+            packets.append(dict(mode=mode, pair=pair, packets=count, compressed=compressed,
+                                before_bytes=before, after_bytes=after, saved_pct=100 * (before-after)/before))
+    return cycles, packets
+
+
 def report(config, rows, folders):
     clients = config["Clients"]
     deliveries = sum(row["rpcs"] for row in rows)
@@ -180,6 +213,8 @@ def report(config, rows, folders):
     ]
     if config.get("DisableFrequencyLimit", False):
         lines.insert(2, "**Diagnostic run.** The plugin property frequency limiter was disabled for this capture.\n")
+    if config.get("DisableCompression", False):
+        lines.insert(2, "**Diagnostic run.** Packet compression was disabled for this capture.\n")
     for folder in folders:
         files = ["server"] + [f"client{i}" for i in range(1, clients + 1)]
         if (folder / "activity.csv").is_file():
@@ -208,9 +243,21 @@ def main(root):
 
     # Publish only after all expected processes, phases and counts have passed validation.
     summary = list(summarize(runs))
+    cycles, packets = worker_diagnostics(folders, loads, cfg)
+    details = report(cfg, summary, folders)
+    if cycles:
+        write_csv(root / "worker-cycles.csv", cycles)
+        details += ("\n[Worker CPU by phase](worker-cycles.csv) covers the send worker, four property workers "
+                    "combined, the RPC worker, and the variable and profiling workers. The router, game thread "
+                    "and other engine work contribute to process CPU separately.\n")
+    if packets:
+        write_csv(root / "compression.csv", packets)
+        details += ("\n[Packet compression](compression.csv) counts live full-packet payloads across the whole "
+                    "run, including setup and warmup. It excludes packet headers and divided packets. "
+                    "Use the timed outbound kB/s column for the comparison with native.\n")
     write_csv(root / "runs.csv", runs)
     write_csv(root / "summary.csv", summary)
-    (root / "report.md").write_text(report(cfg, summary, folders), encoding="utf-8")
+    (root / "report.md").write_text(details, encoding="utf-8")
     print(f"Verified {len(folders)} runs, {len(runs)} phases. Wrote {root / 'report.md'}")
 
 

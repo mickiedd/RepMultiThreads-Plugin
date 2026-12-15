@@ -8,6 +8,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 // Shared serial arithmetic for raw and divided IDs. 0 and 65535 are reserved.
 namespace TsRepPacketSeq
@@ -338,7 +339,25 @@ namespace TsRepClientFlowControl
     template <typename T> class TBoundedFairQueue
     {
         struct FEntry { std::unique_ptr<T> Data; uint64_t Bytes; double Added; };
-        struct FPeer { std::deque<FEntry> Entries; uint64_t Bytes = 0; };
+        // MSVC's deque allocates a block per entry of this size. Store bursts
+        // contiguously instead, keeping the number of slots bounded by peak
+        // live depth. Consumed slots no longer own a payload.
+        struct FPeer
+        {
+            std::vector<FEntry> Entries;
+            size_t Head = 0;
+            uint64_t Bytes = 0;
+            size_t Count() const { return Entries.size() - Head; }
+            void Append(FEntry Entry)
+            {
+                if (Head && Head >= Count() && Entries.size() == Entries.capacity())
+                {
+                    Entries.erase(Entries.begin(), Entries.begin() + Head);
+                    Head = 0;
+                }
+                Entries.push_back(std::move(Entry));
+            }
+        };
         std::mutex Mutex;
         std::unordered_map<uint64_t, FPeer> Peers;
         std::deque<uint64_t> Active;
@@ -351,14 +370,14 @@ namespace TsRepClientFlowControl
             std::lock_guard<std::mutex> Lock(Mutex);
             if (Closed || !CanAdmit(Items, Bytes, Size, Limits.TotalItems, Limits.TotalBytes)) return false;
             auto Found = Peers.find(Peer);
-            const uint64_t PeerItems = Found == Peers.end() ? 0 : Found->second.Entries.size();
+            const uint64_t PeerItems = Found == Peers.end() ? 0 : Found->second.Count();
             const uint64_t PeerBytes = Found == Peers.end() ? 0 : Found->second.Bytes;
             if (!CanAdmit(PeerItems, PeerBytes, Size, Limits.PeerItems, Limits.PeerBytes)) return false;
             std::unique_ptr<T> Data(Make());
             if (!Data) return false;
-            auto& Queue = Peers[Peer];
-            if (Queue.Entries.empty()) Active.push_back(Peer);
-            Queue.Entries.push_back({std::move(Data), Size, Now});
+            auto& Queue = Found == Peers.end() ? Peers[Peer] : Found->second;
+            if (!Queue.Count()) Active.push_back(Peer);
+            Queue.Append({std::move(Data), Size, Now});
             Queue.Bytes += Size;
             ++Items;
             Bytes += Size;
@@ -366,23 +385,36 @@ namespace TsRepClientFlowControl
         }
         // Expiry is reported rather than silently discarded: the caller retires the exact
         // endpoint when essential unsent state has aged out, instead of continuing with a hole.
-        T* Pop(double Now, double MaxAge, bool& Expired)
+        struct FDelivery { T* Data; double Added; };
+        // Amortize the lock across a small round-robin batch. The last item
+        // may cross the byte budget exactly as it can with single-item pops.
+        size_t PopBatch(FDelivery* Output, size_t Capacity, uint64_t ByteBudget)
         {
             std::lock_guard<std::mutex> Lock(Mutex);
-            if (Active.empty()) return nullptr;
-            const uint64_t Peer = Active.front();
-            Active.pop_front();
-            auto It = Peers.find(Peer);
-            auto& Queue = It->second;
-            auto Entry = std::move(Queue.Entries.front());
-            Queue.Entries.pop_front();
-            --Items;
-            Bytes -= Entry.Bytes;
-            Queue.Bytes -= Entry.Bytes;
+            size_t Written = 0;
+            while (Written < Capacity && ByteBudget && !Active.empty())
+            {
+                const uint64_t Peer = Active.front();
+                Active.pop_front();
+                auto It = Peers.find(Peer);
+                auto& Queue = It->second;
+                FEntry& Entry = Queue.Entries[Queue.Head++];
+                --Items;
+                Bytes -= Entry.Bytes;
+                Queue.Bytes -= Entry.Bytes;
+                ByteBudget -= (std::min)(ByteBudget, Entry.Bytes);
+                Output[Written++] = {Entry.Data.release(), Entry.Added};
+                if (!Queue.Count()) Peers.erase(It);
+                else Active.push_back(Peer);
+            }
+            return Written;
+        }
+        T* Pop(double Now, double MaxAge, bool& Expired)
+        {
+            FDelivery Entry;
+            if (!PopBatch(&Entry, 1, UINT64_MAX)) return nullptr;
             Expired = IsExpired(Entry.Added, Now, MaxAge);
-            if (Queue.Entries.empty()) Peers.erase(It);
-            else Active.push_back(Peer);
-            return Entry.Data.release();
+            return Entry.Data;
         }
         void Close()
         {

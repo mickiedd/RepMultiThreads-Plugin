@@ -126,6 +126,7 @@ void ARmtProbe::PostActorCreated()
 	REGISTER_ASYNC_PUBLIC_PROPERTY_NO_COMPARE(Stamp);
 	REGISTER_ASYNC_PUBLIC_PROPERTY(bEnabled);
 	REGISTER_ASYNC_PUBLIC_PROPERTY(Label);
+	REGISTER_ASYNC_PUBLIC_PROPERTY(PackedState);
 	REGISTER_ASYNC_PUBLIC_PROPERTY(Code);
 	REGISTER_ASYNC_PRIVATE_PROPERTY(OwnerValue);
 	REGISTER_ASYNC_SIMULATED_PROPERTY(ObserverValue);
@@ -139,6 +140,8 @@ void ARmtProbe::Advance()
 	ServerOnly = Slot * 100 + Sequence;
 	bEnabled = Sequence % 2 == 0; // First snapshot intentionally matches the constructor default.
 	Label = LabelFor(Slot, Sequence);
+	PackedState.Value = bEnabled ? 0 : uint16(Slot * 100 + Sequence);
+	PackedState.Tag = bEnabled ? 0 : uint8(Sequence);
 	Code = uint16(60000 + ServerOnly);
 	OwnerValue = 10000 + ServerOnly;
 	ObserverValue = 20000 + ServerOnly;
@@ -214,6 +217,7 @@ bool ARmtProbe::Received(int32 Round, bool bOwner) const
 	const int32 Value = Slot * 100 + Round;
 	return !HasAuthority() && ServerOnly == 0 && Sequence == Round && Stamp == StampFor(Slot, Round) &&
 		bEnabled == (Round % 2 == 0) && Label == LabelFor(Slot, Round) && Code == 60000 + Value &&
+		PackedState.Value == (bEnabled ? 0 : Value) && PackedState.Tag == (bEnabled ? 0 : Round) &&
 		OwnerValue == (bOwner ? 10000 + Value : 0) && ObserverValue == (bOwner ? 0 : 20000 + Value) &&
 		AnnouncedRound == Round && PulseRound == Round &&
 		OwnerRpcRound == (bOwner ? Round : 1) && ObserverRpcRound == (bOwner ? 1 : Round);
@@ -221,18 +225,18 @@ bool ARmtProbe::Received(int32 Round, bool bOwner) const
 
 void ARmtProbe::LogPending(int32 Round, bool bOwner) const
 {
-	UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_PENDING expected=%d slot=%d owner=%d seq=%d stamp=%llu private=%d simulated=%d never=%d multicast=%d directed=%d observer=%d pulse=%d finish=%d"),
+	UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_PENDING expected=%d slot=%d owner=%d seq=%d stamp=%llu private=%d simulated=%d never=%d multicast=%d directed=%d observer=%d pulse=%d finish=%d packed=%u/%u"),
 		Round, Slot, bOwner, Sequence, Stamp, OwnerValue, ObserverValue, ServerOnly, AnnouncedRound,
-		OwnerRpcRound, ObserverRpcRound, PulseRound, bConfirmed);
+		OwnerRpcRound, ObserverRpcRound, PulseRound, bConfirmed, uint32(PackedState.Value), uint32(PackedState.Tag));
 }
 
 bool ARmtProbe::CheckNotifications(int32 Round, bool bOwner) const
 {
 	if (SlotCount != 1 || SequenceCount != Round || StampCount != Round || EnabledCount != Round || LabelCount != Round ||
-		CodeCount != Round || OwnerCount != (bOwner ? Round : 0) || ObserverCount != (bOwner ? 0 : Round))
+		PackedStateCount != Round || CodeCount != Round || OwnerCount != (bOwner ? Round : 0) || ObserverCount != (bOwner ? 0 : Round))
 	{
-		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Notifications slot=%d slotCount=%d round=%d owner=%d sequence=%d stamp=%d enabled=%d label=%d code=%d private=%d simulated=%d"),
-			Slot, SlotCount, Round, bOwner, SequenceCount, StampCount, EnabledCount, LabelCount, CodeCount, OwnerCount, ObserverCount);
+		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Notifications slot=%d slotCount=%d round=%d owner=%d sequence=%d stamp=%d enabled=%d label=%d code=%d private=%d simulated=%d packed=%d"),
+			Slot, SlotCount, Round, bOwner, SequenceCount, StampCount, EnabledCount, LabelCount, CodeCount, OwnerCount, ObserverCount, PackedStateCount);
 		return false;
 	}
 	return true;

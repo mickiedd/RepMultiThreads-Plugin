@@ -190,9 +190,15 @@ struct REPMULTITHREADS_API FServerSideBaseData
 {
 	FServerSideBaseData(const void* InData, const SIZE_T InDataSize);
 	~FServerSideBaseData();
+	// Queue ownership moves by pointer. A shallow copy would alias the source's payload.
+	FServerSideBaseData(const FServerSideBaseData&) = delete;
+	FServerSideBaseData& operator=(const FServerSideBaseData&) = delete;
+	SIZE_T GetPayloadAllocationSize() const;
 	void* Data = nullptr;
 	SIZE_T DataSize;
 	double TimeSeconds;
+private:
+	alignas(uint64) uint8 InlineData[64];
 };
 struct REPMULTITHREADS_API FServerSideData : FServerSideBaseData
 {
@@ -226,6 +232,10 @@ struct REPMULTITHREADS_API FServerSideData : FServerSideBaseData
 	// Same test against a caller-supplied timestamp, so a sweep over many entries only pays for one
 	// FPlatformTime::Seconds() call instead of one per entry.
 	bool IsOverdue(double InNowSeconds) const;
+private:
+	friend struct FServerSideClientInfo;
+	// Only the current insertion of a reused packet ID may be evicted.
+	int32 CacheOrderIndex = INDEX_NONE;
 };
 
 struct REPMULTITHREADS_API FServerSideDividedPacketData : FServerSideBaseData
@@ -286,6 +296,8 @@ struct REPMULTITHREADS_API FServerSideClientInfo
 	uint64 GetEndpointGeneration() const { return EndpointGeneration; }
 	const FTsRepEndpointKey& GetEndpoint() const { return HandshakeStatus.GetEndpoint(); }
 	uint64 GetPrimarySessionToken() const { return PrimarySessionToken; }
+	// Only Main sends gameplay packets. Each proven replacement route installs its own capabilities.
+	uint64 ClientFeatureBits = 0;
 	// Shared ownership keeps queued game-thread work on its original route's receipt state.
 	TSharedRef<FTsRepReliableRpcReceiver, ESPMode::ThreadSafe> ReliableRPCReceipts =
 		MakeShared<FTsRepReliableRpcReceiver, ESPMode::ThreadSafe>();
@@ -295,11 +307,7 @@ struct REPMULTITHREADS_API FServerSideClientInfo
 	// Cached Raw Data,
 	// Waiting to Send Again.
 	TMap<uint16, FServerSideData*> CachedRawData;
-	// Keys of CachedRawData in insertion order (oldest at index 0). PacketIds come from
-	// GeneratePacketId() monotonically, so this gives O(1) "evict oldest" instead of the O(N)
-	// min-search over AddedTimeSeconds the eviction used to do on every add once at the cap.
-	// May transiently hold keys that are no longer in the map (removed by the overdue sweep or an
-	// id replacement); those are skipped and dropped when they reach the front.
+	// Insertion order, including stale slots from replaced or invalidated packet IDs.
 	TArray<uint16> CachedRawDataOrder;
 	TMap<uint16, FServerSideDividedPacketData*> CachedDividedPacketData;
 	// Make sure handshake finish, before sending any data.
@@ -336,11 +344,13 @@ private:
 	// thread, so with N clients each client was only swept every N*100 adds. Per-client + time-based
 	// makes the cadence independent of the connection count.
 	double LastCachedRawDataCleanupTimeSeconds = 0.0;
+	int32 CachedRawDataHead = 0;
 
 	// Helper methods for cache management
 	// InNowSeconds: shared timestamp for the whole sweep (see FServerSideData::IsOverdue(double)).
 	void CleanupOverdueCachedRawData(double InNowSeconds);
 	void EnforceCachedRawDataSizeLimit();
+	void CompactCachedRawDataOrder();
 };
 
 struct REPMULTITHREADS_API FServerSideReplayClientInfo final : FServerSideClientInfo
@@ -422,6 +432,8 @@ struct REPMULTITHREADS_API FServerRawData
 	// For Global Only.
 	FServerRawData(const void* InRawData, const uint32 InDataSize, const FString& InKey, const ETsNetSerializationParamType InType);
 	~FServerRawData();
+	FServerRawData(const FServerRawData&) = delete;
+	FServerRawData& operator=(const FServerRawData&) = delete;
 	EServerRawDataType RawDataType;
 	uint64 UniqueID;
 	void* RawData = nullptr;
@@ -429,6 +441,9 @@ struct REPMULTITHREADS_API FServerRawData
 	FString Key;
 	ETsNetSerializationParamType Type;
 	FTsRepObjectLocationLifetime LocationLifetime;
+private:
+	// The consumer reads doubles and 64-bit integers directly from RawData.
+	alignas(uint64) uint8 InlineData[sizeof(uint64)];
 };
 
 struct REPMULTITHREADS_API FServerAddNetTypeData : public ISerializableNetData

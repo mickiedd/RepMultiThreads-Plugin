@@ -14,6 +14,7 @@
 #include "TsRepProtocal.h"
 #include "TsRepClientHandshakePolicy.h"
 #include "TsRepClientReceiveDrainPolicy.h"
+#include "TsRepPacketCompression.h"
 #include "TsRepWireCompat.h"
 #include "TsRepClientWire.h"
 #include "TsRepClientStartupPolicy.h"
@@ -1252,7 +1253,7 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 			*FTsRepUtils::DescribeDatagram(Data, BytesReceived));
 	}
 
-	FTsRepReader_BunchData BunchDataReader(Data, BytesReceived);
+	FTsRepReader_BunchData PacketReader(Data, BytesReceived, false);
 
 	ETsRepPacketKind PacketKind;
 	uint16 DividedPacketsID;
@@ -1262,7 +1263,7 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 	bool bHasCRC;
 	uint64 WireSessionId = 0;
 	bool bHasWireSession = false;
-	BunchDataReader.ExtractPacketHeader(
+	PacketReader.ExtractPacketHeader(
 		PacketKind,
 		WireSessionId,
 		bHasWireSession,
@@ -1281,7 +1282,7 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 	// harmless-looking Full packet with no CRC — indistinguishable from a clean empty datagram
 	// by PacketKind/GetSizeLeft() alone, so only HasReadError() can catch it. Same drop and
 	// same corrupt-marker watchdog, so a systemic truncated stream still kicks to login.
-	if (BunchDataReader.HasReadError() || IsCorruptPacketKind(PacketKind))
+	if (PacketReader.HasReadError() || IsCorruptPacketKind(PacketKind))
 	{
 		// This is the exact assert the user hit. Always dump the full datagram (CRC + hex head +
 		// decoded headers) unconditionally — not gated on GTsRepWireTraceEnabled — because by the
@@ -1359,8 +1360,8 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 
 	if (PacketKind == ETsRepPacketKind::Divided)
 	{
-		SIZE_T NewBlockDataSize = BunchDataReader.GetSizeLeft();
-		void* NewBlock = BunchDataReader.FetchData();
+		SIZE_T NewBlockDataSize = PacketReader.GetSizeLeft();
+		void* NewBlock = PacketReader.FetchData();
 		const bool bFragmentAccepted = FTsRep::Instance().TsRepDividedPacketManager.Add(
 			WireSessionId,
 			bHasWireSession,
@@ -1405,8 +1406,8 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 	// makes the wire safe against a Validate-skew between the two ends.
 	if (GTsRepPacketCRCValidate && bHasCRC)
 	{
-		const SIZE_T FullPayloadSize = BunchDataReader.GetSizeLeft();
-		const uint16 ActualFullCRC16 = FTsRepUtils::ComputeDatagramCRC16(BunchDataReader.GetCurrentData(), FullPayloadSize);
+		const SIZE_T FullPayloadSize = PacketReader.GetSizeLeft();
+		const uint16 ActualFullCRC16 = FTsRepUtils::ComputeDatagramCRC16(PacketReader.GetCurrentData(), FullPayloadSize);
 		if (ActualFullCRC16 != FullPacketCRC16)
 		{
 			// Advance the consecutive-mismatch counter and decide whether the circuit breaker has tripped.
@@ -1457,6 +1458,20 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 			bCRC16BreakerTripped = false;
 		}
 	}
+
+	// Authenticate the session and verify the wire CRC before expanding a full
+	// payload. The reader borrows its buffer only until the staged parse commits.
+	const void* BunchStream = PacketReader.GetCurrentData();
+	SIZE_T BunchStreamSize = PacketReader.GetSizeLeft();
+	TsRepPacketCompression::FBlock Expanded;
+	if (TsRepPacketCompression::IsEncoded(BunchStream, BunchStreamSize))
+	{
+		if (bReplay || InDividedPacketID != 0 || !bHasWireSession) return false;
+		BunchStreamSize = TsRepPacketCompression::Decode(BunchStream, BunchStreamSize, Expanded);
+		if (!BunchStreamSize) return false;
+		BunchStream = Expanded.Data;
+	}
+	FTsRepReader_BunchData BunchDataReader(BunchStream, BunchStreamSize, false);
 
 	// Separate Bunches from a Packet.
 	int32 BunchCount = 0;
@@ -1529,7 +1544,9 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 
 		void* BunchData = BunchDataReader.GetCurrentData();
 
-		FTsRepReader_ServerSideData ServerSideDataReader(BunchData, BunchDataSize);
+		// The validated bunch lies in the packet or the stack expansion block.
+		// Only the staged objects need owned copies, made by their constructors.
+		FTsRepReader_ServerSideData ServerSideDataReader(BunchData, BunchDataSize, false);
 
 		// Point To Next Bunch.
 		BunchDataReader.Jump(BunchDataSize);
@@ -1572,7 +1589,10 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 		}
 
 #if UE_EDITOR
-		FTsRepStatUtils::UpdateReceivedRecordCount(UEnum::GetValueAsString(RawDataType).Replace(TEXT("EServerRawDataType::DataType_"), TEXT("")));
+		if (GIsTsRepThreadStatEnabled)
+		{
+			FTsRepStatUtils::UpdateReceivedRecordCount(UEnum::GetValueAsString(RawDataType).Replace(TEXT("EServerRawDataType::DataType_"), TEXT("")));
+		}
 #endif
 		switch (RawDataType)
 		{
@@ -1642,17 +1662,15 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 					DebugInfo.Append(TEXT("[DividedPacketID]:"));
 					DebugInfo.AppendInt(InDividedPacketID);
 				}
-				auto RawDataSize = ServerSideDataReader.GetSizeLeft();
-				void* NewBlock = ServerSideDataReader.FetchData();
-				INC_MEMORY_STAT_BY(STAT_TsRepThread_Memory5, FMemory::GetAllocSize(NewBlock))
-				if (Ensure(NewBlock && RawDataSize > 0))
+				const SIZE_T RawDataSize = ServerSideDataReader.GetSizeLeft();
+				if (!RawDataSize || !ServerSideDataReader.CanRead(RawDataSize))
 				{
-					StagedReceivedObjDataList.Push(MakeShareable(new FClientSideObjData {
-						FromDSPort, BunchPacketID, ActorGUID, static_cast<uint8*>(NewBlock),
-						RawDataSize, RawDataType, DebugInfo, WireSessionId }));
+					bBunchDesync = true;
+					break;
 				}
-				DEC_MEMORY_STAT_BY(STAT_TsRepThread_Memory5, FMemory::GetAllocSize(NewBlock))
-				FMemory::Free(NewBlock);
+				StagedReceivedObjDataList.Push(MakeShared<FClientSideObjData>(
+					FromDSPort, BunchPacketID, ActorGUID, ServerSideDataReader.GetCurrentData(),
+					RawDataSize, RawDataType, DebugInfo, WireSessionId));
 			}
 			break;
 		case EServerRawDataType::DataType_Global:
@@ -1666,21 +1684,8 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 					ANSI_TO_TCHAR(__FUNCTION__), RawDataSize, static_cast<int32>(RawDataType));
 				break;
 			}
-			void* NewBlock = ServerSideDataReader.FetchData();
-			if (NewBlock == nullptr)
-			{
-				UE_LOG(LogTsRepThread, Error, TEXT("%s FetchData returned null, Type:%d"),
-					ANSI_TO_TCHAR(__FUNCTION__), static_cast<int32>(RawDataType));
-				break;
-			}
-			INC_MEMORY_STAT_BY(STAT_TsRepThread_Memory5, FMemory::GetAllocSize(NewBlock))
-			if (Ensure(NewBlock && RawDataSize > 0))
-			{
-				StagedReceivedRawDataList.Push(MakeShareable(new FClientSideRawData {
-					NewBlock, RawDataSize, RawDataType, BunchPacketID, WireSessionId }));
-			}
-			DEC_MEMORY_STAT_BY(STAT_TsRepThread_Memory5, FMemory::GetAllocSize(NewBlock))
-			FMemory::Free(NewBlock);
+			StagedReceivedRawDataList.Push(MakeShared<FClientSideRawData>(
+				BunchData, RawDataSize, RawDataType, BunchPacketID, WireSessionId));
 			break;
 		}
 		case EServerRawDataType::DataType_NetGUID:
@@ -1789,21 +1794,8 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 						ANSI_TO_TCHAR(__FUNCTION__), RawDataSize, static_cast<int32>(RawDataType));
 					break;
 				}
-				void* NewBlock = ServerSideDataReader.FetchData();
-				if (NewBlock == nullptr)
-				{
-					UE_LOG(LogTsRepThread, Error, TEXT("%s RPC FetchData returned null, Type:%d"),
-						ANSI_TO_TCHAR(__FUNCTION__), static_cast<int32>(RawDataType));
-					break;
-				}
-				INC_MEMORY_STAT_BY(STAT_TsRepThread_Memory5, FMemory::GetAllocSize(NewBlock))
-				if (Ensure(NewBlock && RawDataSize > 0))
-				{
-					StagedReceivedRawDataList.Push(MakeShareable(new FClientSideRawData {
-						NewBlock, RawDataSize, RawDataType, BunchPacketID, WireSessionId }));
-				}
-				DEC_MEMORY_STAT_BY(STAT_TsRepThread_Memory5, FMemory::GetAllocSize(NewBlock))
-				FMemory::Free(NewBlock);
+				StagedReceivedRawDataList.Push(MakeShared<FClientSideRawData>(
+					BunchData, RawDataSize, RawDataType, BunchPacketID, WireSessionId));
 			}
 			break;
 		}

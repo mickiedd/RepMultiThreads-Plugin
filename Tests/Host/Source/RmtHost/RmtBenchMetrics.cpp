@@ -9,6 +9,8 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "RmtBenchmarkCounters.h"
+#include "TsRep.h"
+#include "TsRepThread.h"
 #include <atomic>
 
 #if PLATFORM_WINDOWS
@@ -26,6 +28,7 @@ struct FRmtBenchMetrics::FState
 		uint64 SecondaryBytes = 0, SecondaryPackets = 0;
 		bool bWorkerDriver = false;
 		uint64 WorkerNativePasses = 0;
+		uint64 MainCycles = 0, PropertyCycles = 0, RpcCycles = 0, OtherWorkerCycles = 0;
 	};
 	FSnapshot Begin;
 	TWeakObjectPtr<UWorld> World;
@@ -48,6 +51,7 @@ struct FRmtBenchMetrics::FState
 		{
 			if (!IsValid(Conn) || !Conn->LowLevelSendDel.IsBoundToObject(this)) return false;
 		}
+		Out = FSnapshot{};
 		Out.Seconds = FPlatformTime::Seconds();
 		Out.PrimaryBytes = Bytes.load(std::memory_order_relaxed);
 		Out.PrimaryPackets = Packets.load(std::memory_order_relaxed);
@@ -57,6 +61,23 @@ struct FRmtBenchMetrics::FState
 		{
 			Out.bWorkerDriver = true;
 			Out.WorkerNativePasses = WorkerDriver->GetNativeReplicationPasses();
+			// Two snapshots per phase, outside the per-frame hot path.
+			for (const ETsRepFunType Type : {ERepFun_Main, ERepFun_Variables, ERepFun_RPCs, ERepFun_Profile,
+				ERepFun_ObjPlayer_Tier1, ERepFun_ObjPlayer_Tier2, ERepFun_ObjPlayer_Tier3, ERepFun_ObjPlayer_TierMax})
+			{
+				const FTsRepRunnable* Worker = FTsRep::Thread()[Type];
+				if (!Worker || !Worker->IsRunning()) return false;
+				HANDLE Thread = ::OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, Worker->GetWorkerThreadId());
+				if (!Thread) return false;
+				uint64 Cycles = 0;
+				const bool bRead = ::QueryThreadCycleTime(Thread, &Cycles) != 0;
+				::CloseHandle(Thread);
+				if (!bRead) return false;
+				if (Type == ERepFun_Main) Out.MainCycles += Cycles;
+				else if (Type == ERepFun_RPCs) Out.RpcCycles += Cycles;
+				else if (Type == ERepFun_Profile || Type == ERepFun_Variables) Out.OtherWorkerCycles += Cycles;
+				else Out.PropertyCycles += Cycles;
+			}
 		}
 		auto Ticks = [](const FILETIME& Time) { return (uint64(Time.dwHighDateTime) << 32) | Time.dwLowDateTime; };
 		FILETIME Creation, Exit, Kernel, User;
@@ -211,6 +232,13 @@ FString FRmtBenchMetrics::Finish()
 		UE_LOG(LogTemp, Error, TEXT("RMT_BENCH_FAIL Native replication workers=%d measured=%llu expected=%llu hz=%.4f frames=%d elapsed=%.6f"),
 			End.bWorkerDriver, NativePasses, ExpectedPasses, NativeHz, State->Frames, Seconds);
 		return {};
+	}
+	if (End.bWorkerDriver)
+	{
+		const double Unit = Seconds * 1.e6;
+		UE_LOG(LogTemp, Display, TEXT("RMT_BENCH_MCYCLES_S main=%.3f properties=%.3f rpc=%.3f variables_profile=%.3f"),
+			(End.MainCycles - Begin.MainCycles) / Unit, (End.PropertyCycles - Begin.PropertyCycles) / Unit,
+			(End.RpcCycles - Begin.RpcCycles) / Unit, (End.OtherWorkerCycles - Begin.OtherWorkerCycles) / Unit);
 	}
 	auto Summary = [](TArray<double>& Samples)
 	{

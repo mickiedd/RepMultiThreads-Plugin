@@ -265,11 +265,14 @@ void UGameNetDriver::TickFlush(float DeltaSeconds)
 	}
 
 	TRACE_CPUPROFILER_EVENT_SCOPE(TickFlush_TsRepObjProcessing);
-	FTsRep::Cache().GFrameCounter.Store(GFrameCounter);
 	const bool bServer = IsRunningDedicatedServer();
-	if (!bServer && LastNetGUIDAckTime == 0.0)
+	if (!bServer)
 	{
-		LastNetGUIDAckTime = FPlatformTime::Seconds();
+		FTsRep::Cache().GFrameCounter.Store(GFrameCounter);
+		if (LastNetGUIDAckTime == 0.0)
+		{
+			LastNetGUIDAckTime = FPlatformTime::Seconds();
+		}
 	}
 
 	for (FTsRepObjectIterator It; It; ++It)
@@ -308,6 +311,10 @@ void UGameNetDriver::TickFlush(float DeltaSeconds)
 		SyncActorChannels();
 	}
 	FTsRep::Task().Tick();
+	if (bServer)
+	{
+		FTsRepRunnable::PublishServerFrame(GFrameCounter);
+	}
 }
 
 void UGameNetDriver::SyncActorChannels()

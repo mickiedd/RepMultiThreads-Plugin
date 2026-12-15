@@ -248,7 +248,6 @@ DECLARE_CYCLE_STAT(TEXT("TsRep InitChangedList1"), STAT_TsRep_InitChangedList1, 
 DECLARE_CYCLE_STAT(TEXT("TsRep InitChangedList2"), STAT_TsRep_InitChangedList2, STATGROUP_TSREP);
 DECLARE_CYCLE_STAT(TEXT("TsRep InitChangedList3"), STAT_TsRep_InitChangedList3, STATGROUP_TSREP);
 DECLARE_CYCLE_STAT(TEXT("TsRep GetPendingAckedCount"), STAT_TsRep_GetPendingAckedCount, STATGROUP_TSREP);
-DECLARE_MEMORY_STAT( TEXT( "TsRepArchive Memory1" ), STAT_TsRepArchive_Memory1, STATGROUP_TSREP );
 DECLARE_MEMORY_STAT( TEXT( "TsRepArchive Memory2" ), STAT_TsRepArchive_Memory2, STATGROUP_TSREP );
 DECLARE_MEMORY_STAT( TEXT( "TsRepArchive Memory3" ), STAT_TsRepArchive_Memory3, STATGROUP_TSREP );
 DECLARE_MEMORY_STAT( TEXT( "TsRepArchive Memory4" ), STAT_TsRepArchive_Memory4, STATGROUP_TSREP );
@@ -584,21 +583,14 @@ bool FTsRepReader::IsValid() const
 
 void FTsRepWriter::Clear()
 {
-	if (Buffer != nullptr)
+	Reset();
+	if (HeapBuffer)
 	{
-		// Destruct all non-trivially-copyable objects in reverse order
-		for (int32 i = PlacedObjects.Num() - 1; i >= 0; --i)
-		{
-			const auto& Placement = PlacedObjects[i];
-			void* ObjectPtr = static_cast<uint8*>(Buffer) + Placement.Position;
-			Placement.Destructor(ObjectPtr);
-		}
-		PlacedObjects.Empty();
-
-		DEC_MEMORY_STAT_BY(STAT_TsRepArchive_Memory2, FMemory::GetAllocSize(Buffer))
-		FMemory::Free(Buffer);
-		Buffer = nullptr;
+		DEC_MEMORY_STAT_BY(STAT_TsRepArchive_Memory2, FMemory::GetAllocSize(HeapBuffer))
+		FMemory::Free(HeapBuffer);
+		HeapBuffer = nullptr;
 	}
+	Capacity = 0;
 	TempScriptArray.Empty();
 }
 
@@ -670,12 +662,12 @@ bool FTsRepWriter::IsEqualWithSuffix(const void* PrefixData, const SIZE_T Prefix
 void FTsRepWriter::Reset()
 {
 	// Destruct all non-trivially-copyable objects in reverse order
-	if (Buffer != nullptr)
+	if (PlacedObjects.Num() > 0)
 	{
 		for (int32 i = PlacedObjects.Num() - 1; i >= 0; --i)
 		{
 			const auto& Placement = PlacedObjects[i];
-			void* ObjectPtr = static_cast<uint8*>(Buffer) + Placement.Position;
+			void* ObjectPtr = GetBuffer() + Placement.Position;
 			Placement.Destructor(ObjectPtr);
 		}
 	}
@@ -688,12 +680,11 @@ void FTsRepWriter::Reset()
 
 FTsRepWriter& FTsRepWriter::CopyFrom(const void* InOtherData, const SIZE_T InOtherDataSize)
 {
-	if (InOtherDataSize <= 0) return *this;
-	ExpandBuffer(InOtherDataSize);
-	// ExpandBuffer may have refused to grow (overflow). Never write past the buffer.
-	if (bOverflowed || FMemory::GetAllocSize(GetBuffer()) < Pos + InOtherDataSize)
+	if (InOtherDataSize == 0 || bOverflowed) return *this;
+	if (InOtherDataSize > Capacity - Pos)
 	{
-		return *this;
+		ExpandBuffer(InOtherDataSize);
+		if (bOverflowed) return *this;
 	}
 	FMemory::Memcpy(GetBuffer() + Pos, InOtherData, InOtherDataSize);
 	Pos += InOtherDataSize;
@@ -702,7 +693,7 @@ FTsRepWriter& FTsRepWriter::CopyFrom(const void* InOtherData, const SIZE_T InOth
 
 void* FTsRepWriter::GetData() const
 {
-	return Buffer;
+	return GetBuffer();
 }
 
 void* FTsRepWriter::GetData(const SIZE_T InPosition) const
@@ -710,17 +701,10 @@ void* FTsRepWriter::GetData(const SIZE_T InPosition) const
 	return GetBuffer() + InPosition;
 }
 
-uint8* FTsRepWriter::GetBuffer() const
-{
-	return static_cast<uint8*>(Buffer);
-}
-
 void* FTsRepWriter::GetClonedData() const
 {
 	void* NewBlock = FMemory::Malloc(GetDataSize());
-	FMemory::Memzero(NewBlock, GetDataSize());
-	check(FMemory::GetAllocSize(Buffer) >= GetDataSize())
-	FMemory::Memcpy(NewBlock, Buffer, GetDataSize());
+	if (Pos > 0) FMemory::Memcpy(NewBlock, GetBuffer(), Pos);
 	return NewBlock;
 }
 
@@ -739,26 +723,16 @@ void FTsRepWriter::SaveToFile(const FString& InFileName, const FString& InFileEx
 
 void* FTsRepWriter::ExpandBuffer(const SIZE_T InSizeToExpand)
 {
-	const SIZE_T BlockAllocSize = FMemory::GetAllocSize(Buffer);
-	const SIZE_T FinalSize = Pos + InSizeToExpand;
-	if (FinalSize < BlockAllocSize) return Buffer;
-
-	const SIZE_T ActualFinalSize = FinalSize;
-	// Overflow guard: bail out BEFORE freeing/allocating anything. Growing past the cap
-	// would mean a huge (possibly corrupted) allocation, so instead we keep the existing
-	// buffer intact, flag the overflow, and let the write path drop subsequent bytes.
-	// This converts what used to be a check()-crash into a clean, bounded truncation.
-	if (ActualFinalSize * 2 >= kMaxBufferAllocationSize)
+	// The original growth policy capped writes at half the allocation limit.
+	// Validate before either the addition or the doubling can wrap.
+	if (bOverflowed) return GetBuffer();
+	if (InSizeToExpand >= kMaxBufferAllocationSize / 2 - SIZE_T(Pos))
 	{
 		if (!bOverflowed)
 		{
 			UE_LOG(LogTsRep, Error,
-				TEXT("FTsRepWriter overflow: refusing to grow buffer. Pos=%d, InSizeToExpand=%llu, requiredSize=%llu, wouldAllocate=%llu, kMaxBufferAllocationSize=%llu. Further writes will be dropped until Reset()."),
-				Pos,
-				static_cast<uint64>(InSizeToExpand),
-				static_cast<uint64>(ActualFinalSize),
-				static_cast<uint64>(ActualFinalSize) * 2,
-				static_cast<uint64>(kMaxBufferAllocationSize));
+				TEXT("FTsRepWriter overflow: refusing to grow buffer. Pos=%d, InSizeToExpand=%llu. Further writes will be dropped until Reset()."),
+				Pos, static_cast<uint64>(InSizeToExpand));
 
 			// Dump the C++ call stack so we can see WHICH serialization path triggered the
 			// overflow (only on the first occurrence, to avoid log spam).
@@ -778,45 +752,31 @@ void* FTsRepWriter::ExpandBuffer(const SIZE_T InSizeToExpand)
 			}
 		}
 		bOverflowed = true;
-		return Buffer;
+		return GetBuffer();
 	}
 
-	const int32 TmpBlockSize = GetDataSize();
-	// Helper Block of Memory to Copy Old Buffer.
-	void* TmpBlock = nullptr;
-	if (TmpBlockSize > 0)
+	const SIZE_T Required = Pos + InSizeToExpand;
+	if (Required <= sizeof(InlineBytes))
 	{
-		TmpBlock = FMemory::Malloc(TmpBlockSize);
-		INC_MEMORY_STAT_BY(STAT_TsRepArchive_Memory1, FMemory::GetAllocSize(TmpBlock))
-		check(Buffer)
-		check(FMemory::GetAllocSize(TmpBlock) >= TmpBlockSize)
-		FMemory::Memcpy(TmpBlock, Buffer, TmpBlockSize);
+		Capacity = sizeof(InlineBytes);
+		return InlineBytes;
 	}
-	// Free ONLY the old buffer's raw memory. Do NOT call Clear() here: Clear() runs every
-	// PlacedObjects destructor and empties PlacedObjects/TempScriptArray. The memcpy above already
-	// RELOCATED any placed non-trivially-copyable objects (FString/TArray/... are trivially
-	// relocatable in UE — a memcpy of the struct transfers ownership of the heap storage) into
-	// TmpBlock, and they will be memcpy'd again into the new buffer at the SAME offsets below.
-	// Running their destructors now would free the heap storage that the relocated copies still
-	// point at, leaving dangling pointers that deserialize as garbage. Keep PlacedObjects (offsets
-	// unchanged, so tracking stays valid for the eventual real teardown) and TempScriptArray intact.
-	if (Buffer != nullptr)
+	// Placement records are offsets. Relocate the bytes once and leave
+	// destructors to Reset, including when the first allocation spills inline data.
+	const SIZE_T NewCapacity = FMath::Min(kMaxBufferAllocationSize / 2 - 1, Required * 2);
+	if (HeapBuffer)
 	{
-		DEC_MEMORY_STAT_BY(STAT_TsRepArchive_Memory2, FMemory::GetAllocSize(Buffer))
-		FMemory::Free(Buffer);
-		Buffer = nullptr;
+		DEC_MEMORY_STAT_BY(STAT_TsRepArchive_Memory2, FMemory::GetAllocSize(HeapBuffer))
+		HeapBuffer = static_cast<uint8*>(FMemory::Realloc(HeapBuffer, NewCapacity));
 	}
-	// Allocate new Buffer & re-assignation.
-	Buffer = FMemory::Malloc(ActualFinalSize * 2);
-	INC_MEMORY_STAT_BY(STAT_TsRepArchive_Memory2, FMemory::GetAllocSize(Buffer))
-	FMemory::Memzero(Buffer, ActualFinalSize);
-	check(FMemory::GetAllocSize(Buffer) >= TmpBlockSize)
-	// Copy Old Buffer's Memory.
-	if (TmpBlock) { FMemory::Memcpy(Buffer, TmpBlock, TmpBlockSize); }
-	DEC_MEMORY_STAT_BY(STAT_TsRepArchive_Memory1, FMemory::GetAllocSize(TmpBlock))
-	// Free temp Memory.
-	if (TmpBlock) { FMemory::Free(TmpBlock); }
-	return Buffer;
+	else
+	{
+		HeapBuffer = static_cast<uint8*>(FMemory::Malloc(NewCapacity));
+		if (Pos > 0) FMemory::Memcpy(HeapBuffer, InlineBytes, Pos);
+	}
+	Capacity = NewCapacity;
+	INC_MEMORY_STAT_BY(STAT_TsRepArchive_Memory2, FMemory::GetAllocSize(HeapBuffer))
+	return HeapBuffer;
 }
 
 void FTsRepWriter::WriteBit(bool bValue)
@@ -881,6 +841,7 @@ void FTsRepArchive::Clear()
 	DataBitsReceived.Empty();
 	LastPushedToObjectTimeList.Empty();
 	ChangedList.Empty();
+	bJustPushed = false;
 	EverChangedBitList.Empty();
 	HashAcked.Empty();
 	PropertiesMap.Empty();
@@ -1086,9 +1047,15 @@ void FTsRepArchive::MarkChanged(const int32 Index)
 	// Mark Changed for whole.
 	bJustPushed = true;
 	// Mark Changed for Specific Player.
-	for (const auto& List : ChangedList)
+	for (auto& Pair : ChangedList)
 	{
-		MarkChanged(List.Key, Index);
+		FChangeListData& List = Pair.Value;
+		while (List.Num() <= Index)
+		{
+			List.Add(true);
+		}
+		List.Set(Index, true);
+		List.bJustPushed = true;
 	}
 	if (GIsNpDebugEnabled)
 	{
@@ -1096,24 +1063,6 @@ void FTsRepArchive::MarkChanged(const int32 Index)
 			ANSI_TO_TCHAR(__FUNCTION__),
 			*GetKey(Index));
 	}
-}
-
-void FTsRepArchive::MarkChanged(const uint64 UniquePlayerId, const int32 Index)
-{
-	if (!IsValid())
-	{
-		// Only Mark not change when Packet sent.
-		return;
-	}
-
-	auto& List = ChangedList[UniquePlayerId];
-	while (List.Num() <= Index)
-	{
-		List.Add(true);
-	}
-	List.Set(Index, true);
-
-	JustPushedList.FindOrAdd(UniquePlayerId) = true;
 }
 
 void FTsRepArchive::MarkEverChanged(const int32 Index)
@@ -1156,6 +1105,7 @@ FTsRepPropertyInfo::FTsRepPropertyInfo(const FTsRepPropertyInfo& Other)
 	, LifetimeCondition(Other.LifetimeCondition)
 	, VisibleType(Other.VisibleType)
 	, Data(nullptr)
+	, Index(Other.Index)
 	, DataSize(0)
 	, SerializedDataSize(0)
 {
@@ -1170,6 +1120,7 @@ FTsRepPropertyInfo::FTsRepPropertyInfo(FTsRepPropertyInfo&& Other) noexcept
 	, LifetimeCondition(Other.LifetimeCondition)
 	, VisibleType(Other.VisibleType)
 	, Data(Other.Data)
+	, Index(Other.Index)
 	, DataSize(Other.DataSize)
 	, SerializedDataSize(Other.SerializedDataSize)
 {
@@ -1188,12 +1139,14 @@ FTsRepPropertyInfo& FTsRepPropertyInfo::operator=(const FTsRepPropertyInfo& Othe
 {
 	if (this != &Other)
 	{
+		Clear();
 		Key = Other.Key;
 		Type = Other.Type;
 		bUniversal = Other.bUniversal;
 		ReliableType = Other.ReliableType;
 		LifetimeCondition = Other.LifetimeCondition;
 		VisibleType = Other.VisibleType;
+		Index = Other.Index;
 		CopyBufferFrom(Other);
 	}
 	return *this;
@@ -1210,6 +1163,7 @@ FTsRepPropertyInfo& FTsRepPropertyInfo::operator=(FTsRepPropertyInfo&& Other) no
 		ReliableType = Other.ReliableType;
 		LifetimeCondition = Other.LifetimeCondition;
 		VisibleType = Other.VisibleType;
+		Index = Other.Index;
 		Data = Other.Data;
 		DataSize = Other.DataSize;
 		SerializedDataSize = Other.SerializedDataSize;
@@ -1230,7 +1184,7 @@ FTsRepPropertyInfo& FTsRepPropertyInfo::operator=(FTsRepPropertyInfo&& Other) no
 
 void FTsRepPropertyInfo::CopyBufferFrom(const FTsRepPropertyInfo& Other)
 {
-	Clear();
+	check(!Data);
 
 	SerializedDataSize = Other.SerializedDataSize;
 
@@ -1238,6 +1192,15 @@ void FTsRepPropertyInfo::CopyBufferFrom(const FTsRepPropertyInfo& Other)
 
 	if (Other.Data == nullptr)
 	{
+		return;
+	}
+
+	if (Other.Type == NS_String)
+	{
+		// The property owns its character storage. A copy must survive a
+		// subsequent write or destruction of the source archive.
+		*GetValuePtr<FString>() = *static_cast<const FString*>(Other.Data);
+		SerializedDataSize = Other.SerializedDataSize;
 		return;
 	}
 
@@ -1260,6 +1223,10 @@ void FTsRepPropertyInfo::Clear()
 {
 	if (Data)
 	{
+		if (Type == NS_String)
+		{
+			static_cast<FString*>(Data)->~FString();
+		}
 		FMemory::Free(Data);
 	}
 	Data = nullptr;
@@ -1284,6 +1251,11 @@ void FTsRepPropertyInfo::Init(const FString& InKey, ETsNetSerializationParamType
 
 void* FTsRepPropertyInfo::SetAndReturnBufferValuePtr(const SIZE_T InDataSize)
 {
+	if (Type == NS_String)
+	{
+		// Never resize an owning FString as an untyped byte array.
+		return InDataSize == sizeof(FString) ? GetValuePtr<FString>() : nullptr;
+	}
 	if (Data == nullptr || DataSize != InDataSize)
 	{
 		FTsRepWriter TsRepWriter;
@@ -1316,6 +1288,15 @@ void* FTsRepPropertyInfo::SetAndReturnBufferValuePtr(const SIZE_T InDataSize)
 
 void FTsRepPropertyInfo::SetBufferValue(const void* InData, const SIZE_T InDataSize)
 {
+	if (Type == NS_String)
+	{
+		if (InData && InDataSize == sizeof(FString))
+		{
+			*GetValuePtr<FString>() = *static_cast<const FString*>(InData);
+			SerializedDataSize = InDataSize;
+		}
+		return;
+	}
 	FMemory::Memcpy(SetAndReturnBufferValuePtr(InDataSize), InData, InDataSize);
 	SerializedDataSize = InDataSize;
 }
@@ -1329,6 +1310,11 @@ T* FTsRepPropertyInfo::GetValuePtr()
 		SerializedDataSize = DataSize = FMemory::GetAllocSize(Data);
 		SerializedDataSize = FTsRepArchive::IsFixedSizeType(Type) ? sizeof(T) : DataSize;
 		FMemory::Memzero(Data, DataSize);
+		if constexpr (std::is_same_v<T, FString>)
+		{
+			new (Data) FString();
+			DataSize = sizeof(FString);
+		}
 		// checkf((Type != NS_BigInt && Type != NS_BigUInt) || sizeof(T) == sizeof(int64), TEXT("%s,%d,%d"), *Key, sizeof(T), SerializedDataSize);
 		checkf(Type != NS_Vector || sizeof(T) == sizeof(FVector), TEXT("%s,%d,%d"), *Key, sizeof(T), SerializedDataSize);
 	}
@@ -1336,18 +1322,30 @@ T* FTsRepPropertyInfo::GetValuePtr()
 }
 
 template<class T>
-bool FTsRepArchive::PushT(const FString& Key, T Value)
+FTsRepPropertyInfo* FTsRepArchive::PushT(const FString& Key, const T& Value)
 {
 	LastActiveTime = FPlatformTime::Seconds();
-	if (!HasNetType(Key))
+	// AddNetType guarantees unique keys. Reuse the same lookup for policy,
+	// comparison, dirty bits and the caller's serialized-size update.
+	const int32 Index = GetPropertyIndex(Key);
+	if (Index == INDEX_NONE)
 	{
 		// Cache the value for later retry when type becomes available
 		FCachedPropertyValue CachedValue;
 		CachedValue.Key = Key;
 		CachedValue.Type = NS_None; // Will be determined when retrying
 		CachedValue.CachedTime = FPlatformTime::Seconds();
-		CachedValue.Data.SetNumUninitialized(sizeof(T));
-		FMemory::Memcpy(CachedValue.Data.GetData(), &Value, sizeof(T));
+		if constexpr (std::is_same_v<T, FString>)
+		{
+			// Registration can happen after the source string has gone away.
+			CachedValue.StringValue = Value;
+		}
+		else
+		{
+			static_assert(std::is_trivially_copyable_v<T>);
+			CachedValue.Data.SetNumUninitialized(sizeof(T));
+			FMemory::Memcpy(CachedValue.Data.GetData(), &Value, sizeof(T));
+		}
 
 		// Remove old cached value with same key if exists
 		for (int32 i = PendingPropertyValues.Num() - 1; i >= 0; --i)
@@ -1367,25 +1365,29 @@ bool FTsRepArchive::PushT(const FString& Key, T Value)
 				ANSI_TO_TCHAR(__FUNCTION__), *Key, PendingPropertyValues.Num());
 		}
 
-		return false;
+		return nullptr;
 	}
-	if (!PropertyCanBeReplicated(Key))
+	FTsRepPropertyInfo& Property = PropertiesMap[Index];
+	const bool bMatchesType =
+		(std::is_same_v<T, FTsRepNumberData> && Property.Type == NS_Number) ||
+		(std::is_same_v<T, int64> && (Property.Type == NS_BigInt || Property.Type == NS_BigUInt)) ||
+		(std::is_same_v<T, uint64> && Property.Type == NS_Object) ||
+		(std::is_same_v<T, bool> && Property.Type == NS_Bool) ||
+		(std::is_same_v<T, FString> && Property.Type == NS_String);
+	if (!bMatchesType || Property.LifetimeCondition == COND_Never)
 	{
-		return false;
+		return nullptr;
 	}
 	SCOPE_CYCLE_COUNTER(STAT_TsRep_Push);
-	// For bandwidth optimize.
-	T* CacheValuePtr = GetPtrT<T>(Key);
-	int32 Index = GetIndex(Key);
-// Reliable_Always: mark the property changed on every assignment, even when the value is unchanged.
-	const bool bAlwaysReplicate = (Index >= 0 && GetReliableType(Index) == ETsRepReliableType::Reliable_Always);
-	if (bAlwaysReplicate || CacheValuePtr == nullptr || *CacheValuePtr != Value || EverChangedBitList.Num() <= Index || !EverChangedBitList[Index] || !GIsBandwidthOptimizationEnabled)
+	T* Stored = Property.GetValuePtr<T>();
+	if (Property.ReliableType == ETsRepReliableType::Reliable_Always || *Stored != Value ||
+		!EverChangedBitList.IsValidIndex(Index) || !EverChangedBitList[Index] || !GIsBandwidthOptimizationEnabled)
 	{
-		MarkChanged(GetIndex(Key));
-		*GetPtrT<T>(Key) = Value;
-		return true;
+		MarkChanged(Index);
+		*Stored = Value;
+		return &Property;
 	}
-	return false;
+	return nullptr;
 }
 
 template <class T>
@@ -1412,21 +1414,6 @@ void* FTsRepArchive::GetBufferValue(const FString& Key, SIZE_T& OutDataSize)
 		return !!OutDataSize ? FoundProp->SetAndReturnBufferValuePtr(OutDataSize) : nullptr;
 	}
 	return nullptr;
-}
-
-void FTsRepArchive::SetBufferValue(const FString& Key, const void* InData, const SIZE_T InDataSize)
-{
-	if (const auto FoundProp = PropertiesMap.FindByPredicate([&](const FTsRepPropertyInfo& Pair) { return Pair.Key == Key; }))
-	{
-		return FoundProp->SetBufferValue(InData, InDataSize);
-	}
-}
-
-int32 FTsRepArchive::GetIndex(const FString& Key)
-{
-	const int32 Index = PropertiesMap.IndexOfByPredicate([&Key](const FTsRepPropertyInfo& Pair) { return Pair.Key == Key; });
-	return Index == INDEX_NONE ? PropertiesMap.Num() : Index;
-
 }
 
 double RoundToDecimalPlaces(double Value, int32 DecimalPlaces)
@@ -1552,21 +1539,11 @@ static int32 GetNumberValueSizeFromType(const ETsRepNumberDataType Type)
 
 void FTsRepArchive::PushNumber(const FString& Key, double ValueDouble)
 {
-	SCOPE_CYCLE_COUNTER(STAT_TsRep_Push);
-
-	// A raw value can arrive before AddNetType has reached this archive. Let PushT
-	// cache that value so AddNetType can replay it; once the key is registered,
-	// still honor COND_Never.
-	if (HasNetType(Key) && !PropertyCanBeReplicated(Key))
-	{
-		return;
-	}
-
 	FTsRepNumberData NumberData { Tn_Double, ValueDouble };
 
 	const auto TotalDataSize = GetNumberTypeActualSize(NumberData);
 
-	if (PushT<FTsRepNumberData>(Key, NumberData))
+	if (FTsRepPropertyInfo* Property = PushT<FTsRepNumberData>(Key, NumberData))
 	{
 #if !UE_BUILD_SHIPPING
 		if (GIsDebugSpecificObjectNameEnabled && !GDebugSpecificObjectName.IsEmpty() && Key == GDebugSpecificObjectName)
@@ -1576,8 +1553,7 @@ void FTsRepArchive::PushNumber(const FString& Key, double ValueDouble)
 				*Key, *GDebugSpecificObjectName, ValueDouble);
 		}
 #endif
-		// SetPropBitSize(Key, TotalDataSize * 8);
-		SetPropByteSize(Key, TotalDataSize);
+		Property->SetSerializedDataSize(TotalDataSize);
 		if (GIsNpDebugEnabled)
 		{
 			UE_LOG(LogTsRep, Log, TEXT("%s: Key[%s] Value[%f]."),
@@ -1592,7 +1568,7 @@ void FTsRepArchive::PushNumber(const FString& Key, double ValueDouble)
 
 void FTsRepArchive::PushBigInt(const FString& Key, int64 ValueBigInt)
 {
-	if (PushT<int64>(Key, ValueBigInt))
+	if (FTsRepPropertyInfo* Property = PushT<int64>(Key, ValueBigInt))
 	{
 #if !UE_BUILD_SHIPPING
 		if (GIsDebugSpecificObjectNameEnabled && !GDebugSpecificObjectName.IsEmpty() && Key == GDebugSpecificObjectName)
@@ -1602,8 +1578,7 @@ void FTsRepArchive::PushBigInt(const FString& Key, int64 ValueBigInt)
 				*Key, *GDebugSpecificObjectName, ValueBigInt);
 		}
 #endif
-		// SetPropBitSize(Key, sizeof(int64) * 8);
-		SetPropByteSize(Key, sizeof(int64));
+		Property->SetSerializedDataSize(sizeof(int64));
 		if (GIsNpDebugEnabled)
 		{
 			UE_LOG(LogTsRep, Log, TEXT("%s: Key[%s] Value[%lld]."),
@@ -1615,7 +1590,7 @@ void FTsRepArchive::PushBigInt(const FString& Key, int64 ValueBigInt)
 
 void FTsRepArchive::PushStr(const FString& Key, FString const& Value)
 {
-	if (PushT<FString>(Key, Value))
+	if (FTsRepPropertyInfo* Property = PushT<FString>(Key, Value))
 	{
 #if !UE_BUILD_SHIPPING
 		if (GIsDebugSpecificObjectNameEnabled && !GDebugSpecificObjectName.IsEmpty() && Key == GDebugSpecificObjectName)
@@ -1628,25 +1603,21 @@ void FTsRepArchive::PushStr(const FString& Key, FString const& Value)
 		if (Value.IsEmpty())
 		{
 			// Optimize: Write 0 Bit for Empty string.
-			// SetPropBitSize(Key, 0);
-			SetPropByteSize(Key, 0);
+			Property->SetSerializedDataSize(0);
 		}
 		else
 		{
-			// If nothing Changed,
-			// will ignore.
 			FBitWriter TempWriter(0, true);
-			FString TempValue = Value;
-			TempWriter << TempValue;
+			TempWriter << *Property->GetValuePtr<FString>();
 			SIZE_T BufferSize = TempWriter.GetNumBytes();
-			SetPropByteSize(Key, BufferSize);
+			Property->SetSerializedDataSize(BufferSize);
 		}
 	}
 }
 
 void FTsRepArchive::PushBool(const FString& Key, bool Value)
 {
-	if (PushT<bool>(Key, Value))
+	if (FTsRepPropertyInfo* Property = PushT<bool>(Key, Value))
 	{
 #if !UE_BUILD_SHIPPING
 		if (GIsDebugSpecificObjectNameEnabled && !GDebugSpecificObjectName.IsEmpty() && Key == GDebugSpecificObjectName)
@@ -1656,8 +1627,7 @@ void FTsRepArchive::PushBool(const FString& Key, bool Value)
 				*Key, *GDebugSpecificObjectName, Value);
 		}
 #endif
-		// SetPropBitSize(Key, sizeof(bool) * 8);
-		SetPropByteSize(Key, sizeof(bool));
+		Property->SetSerializedDataSize(sizeof(bool));
 	}
 }
 
@@ -1728,8 +1698,10 @@ void FTsRepArchive::PushStruct(const FString& Key, const TArray<uint8>& Value)
 		BufferByteSize = 0;
 	}
 
+	// The legacy blob format uses an empty payload for all-zero bytes.
+	// Native NetSerialize can use a real zero value to clear prior state.
+	if (GetNetType(Key) == NS_Struct)
 	{
-		// Special Logic for TsStruct.
 		bool bIsAllZero = true;
 		for (int32 i = 0; i < Value.Num(); i++)
 		{
@@ -1750,26 +1722,24 @@ void FTsRepArchive::PushStruct(const FString& Key, const TArray<uint8>& Value)
 bool FTsRepArchive::PushRawStruct(const FString& Key, const void* Value, const int32 DataByteSize)
 {
 	SCOPE_CYCLE_COUNTER(STAT_TsRep_PushRawStruct);
-	if (!PropertyCanBeReplicated(Key))
+	const int32 Index = GetPropertyIndex(Key);
+	if (Index == INDEX_NONE || !Value || DataByteSize <= 0)
+	{
+		return false;
+	}
+	FTsRepPropertyInfo& Property = PropertiesMap[Index];
+	if (Property.LifetimeCondition == COND_Never || Property.Type == NS_String)
 	{
 		return false;
 	}
 	LastActiveTime = FPlatformTime::Seconds();
-	if (DataByteSize == 0)
+	// Compare payload lengths, not the allocator's rounded-up block size.
+	const SIZE_T Size = static_cast<SIZE_T>(DataByteSize);
+	if (!Property.Data || Property.GetSerializedDataSize() != Size ||
+		Property.GetDataSize() < Size || FMemory::Memcmp(Property.Data, Value, Size) != 0)
 	{
-		return false;
-	}
-	SIZE_T OutOldDataSize;
-	auto OldBufferData = GetBufferValue(Key, OutOldDataSize);
-	if (!OldBufferData || OutOldDataSize != DataByteSize || FMemory::Memcmp(OldBufferData, Value, DataByteSize) != 0)
-	{
-		// This Buffer.
-		const auto NewBuff = static_cast<uint8*>(const_cast<void*>(Value));
-		// Body.
-		MarkChanged(GetIndex(Key));
-		{
-			SetBufferValue(Key, Value, DataByteSize);
-		}
+		MarkChanged(Index);
+		Property.SetBufferValue(Value, Size);
 		if (GIsNpDebugEnabled)
 		{
 			// Checking...
@@ -1786,7 +1756,7 @@ bool FTsRepArchive::PushRawStruct(const FString& Key, const void* Value, const i
 				}
 				return bIsAllZero;
 			};
-			check(!LambdaCheckZero(static_cast<uint8*>(const_cast<void*>(Value)), DataByteSize))
+			check(Property.Type != NS_Struct || !LambdaCheckZero(static_cast<const uint8*>(Value), DataByteSize))
 			UE_LOG(LogTsRep, Log, TEXT("%s: DataSize:%d %s"),
 				ANSI_TO_TCHAR(__FUNCTION__),
 				DataByteSize,
@@ -1801,7 +1771,7 @@ bool FTsRepArchive::PushObject(const FString& Key, const uint64 ObjectId)
 {
 	void* OldBuffer = GetBufferValue(Key);
 	uint64 OldValue = OldBuffer ? *static_cast<uint64*>(OldBuffer) : 0;
-	if (PushT<uint64>(Key, ObjectId))
+	if (FTsRepPropertyInfo* Property = PushT<uint64>(Key, ObjectId))
 	{
 #if !UE_BUILD_SHIPPING
 		if (GIsDebugSpecificObjectNameEnabled && !GDebugSpecificObjectName.IsEmpty() && Key == GDebugSpecificObjectName)
@@ -1811,8 +1781,7 @@ bool FTsRepArchive::PushObject(const FString& Key, const uint64 ObjectId)
 				*Key, *GDebugSpecificObjectName, ObjectId);
 		}
 #endif
-		// SetPropBitSize(Key, sizeof(uint64) * 8);
-		SetPropByteSize(Key, sizeof(uint64));
+		Property->SetSerializedDataSize(sizeof(uint64));
 	}
 	else
 	{
@@ -2017,7 +1986,6 @@ void FTsRepArchive::RemoveAcked(const uint64 ExitingPlayerId)
 	}
 	HashAcked.Remove(ExitingPlayerId);
 	ChangedList.Remove(ExitingPlayerId);
-	JustPushedList.Remove(ExitingPlayerId);
 }
 
 // This should be exec on the client.
@@ -2797,10 +2765,13 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 							float NumberFloat;
 							Reader << NumberFloat;
 							Number = NumberFloat;
-							Reader.AppendDebugInfo(FString::Printf(
-								TEXT("%s=%f"),
-								*Key,
-								NumberFloat));
+							if (Reader.HasDebugInfo())
+							{
+								Reader.AppendDebugInfo(FString::Printf(
+									TEXT("%s=%f"),
+									*Key,
+									NumberFloat));
+							}
 						}
 						break;
 						case Tn_Uint8:
@@ -2809,10 +2780,13 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 							uint8 NumberUint8;
 							Reader << NumberUint8;
 							Number = NumberUint8;
-							Reader.AppendDebugInfo(FString::Printf(
-								TEXT("%s=%u"),
-								*Key,
-								NumberUint8));
+							if (Reader.HasDebugInfo())
+							{
+								Reader.AppendDebugInfo(FString::Printf(
+									TEXT("%s=%u"),
+									*Key,
+									NumberUint8));
+							}
 						}
 						break;
 						case Tn_Int8:
@@ -2821,10 +2795,13 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 							int8 NumberInt8;
 							Reader << NumberInt8;
 							Number = NumberInt8;
-							Reader.AppendDebugInfo(FString::Printf(
-								TEXT("%s=%d"),
-								*Key,
-								NumberInt8));
+							if (Reader.HasDebugInfo())
+							{
+								Reader.AppendDebugInfo(FString::Printf(
+									TEXT("%s=%d"),
+									*Key,
+									NumberInt8));
+							}
 						}
 						break;
 						case Tn_Int16:
@@ -2832,10 +2809,13 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 							int16 NumberInt16;
 							Reader << NumberInt16;
 							Number = NumberInt16;
-							Reader.AppendDebugInfo(FString::Printf(
-								TEXT("%s=%d"),
-								*Key,
-								NumberInt16));
+							if (Reader.HasDebugInfo())
+							{
+								Reader.AppendDebugInfo(FString::Printf(
+									TEXT("%s=%d"),
+									*Key,
+									NumberInt16));
+							}
 						}
 						break;
 					case Tn_Uint16:
@@ -2843,10 +2823,13 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 							uint16 NumberUint16;
 							Reader << NumberUint16;
 							Number = NumberUint16;
-							Reader.AppendDebugInfo(FString::Printf(
-								TEXT("%s=%u"),
-								*Key,
-								NumberUint16));
+							if (Reader.HasDebugInfo())
+							{
+								Reader.AppendDebugInfo(FString::Printf(
+									TEXT("%s=%u"),
+									*Key,
+									NumberUint16));
+							}
 						}
 						break;
 					case Tn_Int32:
@@ -2855,10 +2838,13 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 							int32 NumberInt32;
 							Reader << NumberInt32;
 							Number = NumberInt32;
-							Reader.AppendDebugInfo(FString::Printf(
-								TEXT("%s=%d"),
-								*Key,
-								NumberInt32));
+							if (Reader.HasDebugInfo())
+							{
+								Reader.AppendDebugInfo(FString::Printf(
+									TEXT("%s=%d"),
+									*Key,
+									NumberInt32));
+							}
 						}
 						break;
 					case Tn_Uint32:
@@ -2867,20 +2853,26 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 							uint32 NumberUint32;
 							Reader << NumberUint32;
 							Number = NumberUint32;
-							Reader.AppendDebugInfo(FString::Printf(
-								TEXT("%s=%u"),
-								*Key,
-								NumberUint32));
+							if (Reader.HasDebugInfo())
+							{
+								Reader.AppendDebugInfo(FString::Printf(
+									TEXT("%s=%u"),
+									*Key,
+									NumberUint32));
+							}
 						}
 						break;
 					case Tn_Double:
 						{
 							// Read as double.
 							Reader << Number;
-							Reader.AppendDebugInfo(FString::Printf(
-								TEXT("%s=%f"),
-								*Key,
-								Number));
+							if (Reader.HasDebugInfo())
+							{
+								Reader.AppendDebugInfo(FString::Printf(
+									TEXT("%s=%f"),
+									*Key,
+									Number));
+							}
 							break;
 						}
 					case Tn_UInt64:
@@ -2907,10 +2899,13 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 								}
 							}
 							Number = ValueUInt64;
-							Reader.AppendDebugInfo(FString::Printf(
-								TEXT("%s=%llu"),
-								*Key,
-								ValueUInt64));
+							if (Reader.HasDebugInfo())
+							{
+								Reader.AppendDebugInfo(FString::Printf(
+									TEXT("%s=%llu"),
+									*Key,
+									ValueUInt64));
+							}
 							break;
 						}
 					default:
@@ -2948,10 +2943,13 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 					else
 					{
 						Reader << Str;
-						Reader.AppendDebugInfo(FString::Printf(
-							TEXT("%s=%s"),
-							*Key,
-							*Str));
+						if (Reader.HasDebugInfo())
+						{
+							Reader.AppendDebugInfo(FString::Printf(
+								TEXT("%s=%s"),
+								*Key,
+								*Str));
+						}
 					}
 				}
 				if (bChanged)
@@ -2966,10 +2964,13 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 				{
 					int64 BigInt = 0;
 					Reader << BigInt;
-					Reader.AppendDebugInfo(FString::Printf(
-						TEXT("%s=%llu"),
-						*Key,
-						BigInt));
+					if (Reader.HasDebugInfo())
+					{
+						Reader.AppendDebugInfo(FString::Printf(
+							TEXT("%s=%llu"),
+							*Key,
+							BigInt));
+					}
 					if (bChanged)
 					{
 						bReadSomething |= PushSerializedDataToObject(Object, Key, Type, BigInt, (PropBitSize + 7) / 8, PropertyIndex);
@@ -2983,10 +2984,13 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 				if (PropBitSize > 0)
 				{
 					Reader << Bool;
-					Reader.AppendDebugInfo(FString::Printf(
-						TEXT("%s=%s"),
-						*Key,
-						Bool ? TEXT("true") : TEXT("false")));
+					if (Reader.HasDebugInfo())
+					{
+						Reader.AppendDebugInfo(FString::Printf(
+							TEXT("%s=%s"),
+							*Key,
+							Bool ? TEXT("true") : TEXT("false")));
+					}
 				}
 				if (bChanged)
 				{
@@ -3000,10 +3004,13 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 				{
 					FVector Vector;
 					Reader << Vector;
-					Reader.AppendDebugInfo(FString::Printf(
-						TEXT("%s=%s"),
-						*Key,
-						*Vector.ToString()));
+					if (Reader.HasDebugInfo())
+					{
+						Reader.AppendDebugInfo(FString::Printf(
+							TEXT("%s=%s"),
+							*Key,
+							*Vector.ToString()));
+					}
 					if (bChanged)
 					{
 						if (GAvoidPushingIdenticalBufferDataEnabled &&
@@ -3028,10 +3035,13 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 				if (PropBitSize > 0)
 				{
 					Reader << Rotation;
-					Reader.AppendDebugInfo(FString::Printf(
-						TEXT("%s=%s"),
-						*Key,
-						*Rotation.ToString()));
+					if (Reader.HasDebugInfo())
+					{
+						Reader.AppendDebugInfo(FString::Printf(
+							TEXT("%s=%s"),
+							*Key,
+							*Rotation.ToString()));
+					}
 				}
 				if (bChanged)
 				{
@@ -3062,11 +3072,16 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 						Reader << Byte;
 						TempBuffer.Add(Byte);
 					}
-					Reader.AppendDebugInfo(FString::Printf(
-						TEXT("%s=<Size:%d>"),
-						*Key,
-						TempBuffer.Num()));
-					if (GAvoidPushingIdenticalBufferDataEnabled &&
+					if (Reader.HasDebugInfo())
+					{
+						Reader.AppendDebugInfo(FString::Printf(
+							TEXT("%s=<Size:%d>"),
+							*Key,
+							TempBuffer.Num()));
+					}
+					// Native structs check equality against decoded object state. Even
+					// a repeated payload must acknowledge a successful application.
+					if (Type == NS_Struct && GAvoidPushingIdenticalBufferDataEnabled &&
 						!PushRawStruct(Key, TempBuffer.GetData(), TempBuffer.Num()) &&
 						!IsPushingIdenticalDataTimeOverdue(Key)) // Only check on short time interval.
 					{
@@ -3087,10 +3102,13 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 			{
 				uint64 ObjectId = 0;
 				Reader << ObjectId;
-				Reader.AppendDebugInfo(FString::Printf(
-					TEXT("%s=%llu"),
-					*Key,
-					ObjectId));
+				if (Reader.HasDebugInfo())
+				{
+					Reader.AppendDebugInfo(FString::Printf(
+						TEXT("%s=%llu"),
+						*Key,
+						ObjectId));
+				}
 				if (bChanged)
 				{
 					// A nonzero object reference is not successfully applied until its target exists in
@@ -3255,11 +3273,14 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 	}
 
 	// Final summary line: how many bits were consumed in total.
-	Reader.AppendDebugInfo(FString::Printf(
-		TEXT("BitsConsumed=%lld ReaderPos=%lld ReaderNumBits=%lld"),
-		Reader.GetPosBits(),
-		Reader.GetPosBits(),
-		Reader.GetNumBits()));
+	if (Reader.HasDebugInfo())
+	{
+		Reader.AppendDebugInfo(FString::Printf(
+			TEXT("BitsConsumed=%lld ReaderPos=%lld ReaderNumBits=%lld"),
+			Reader.GetPosBits(),
+			Reader.GetPosBits(),
+			Reader.GetNumBits()));
+	}
 }
 
 bool FTsRepArchive::PushSerializedDataToObject(UObject* InObj, const FString& InKey, const ETsNetSerializationParamType ParamType, auto& InDataValue, int32 InDataSize, const int32 InPropertyIndex)
@@ -3458,8 +3479,7 @@ bool FTsRepArchive::ApplyLODFactorAndCheckReliable(const uint64 InPlayerUniqueId
 			continue;
 		}
 
-		const double TimeSinceLastChange = CurrentTimeSeconds - CachedBitList.ChangedTimeList[OutBitListCount];
-		const bool bShouldApplyLOD = TimeSinceLastChange * InRepUpdateDeltaFactor < GPropertyUpdateFrequency;
+		const bool bShouldApplyLOD = CachedBitList.ShouldDefer(OutBitListCount, CurrentTimeSeconds, InRepUpdateDeltaFactor, GPropertyUpdateFrequency);
 		// Don't need to send if the bit is not changed.
 		if (bChanged && bShouldApplyLOD)
 		{
@@ -3473,11 +3493,11 @@ bool FTsRepArchive::ApplyLODFactorAndCheckReliable(const uint64 InPlayerUniqueId
 			if (GIsLODDebugEnabled)
 			{
 				FString IPAndPort = FTsRepUtils::GetIPAndPortFromUniqueNumber(InPlayerUniqueId);
-				UE_LOG(LogTsRep, Log, TEXT("[LOD Skip] Property: %s, Player: [%llu](%s), TimeSinceChange: %.3fs, DeltaFactor: %.2f, Threshold: %.3fs, BytesSkipped: %d"),
+				UE_LOG(LogTsRep, Log, TEXT("[LOD Skip] Property: %s, Player: [%llu](%s), TimeSinceSend: %.3fs, DeltaFactor: %.2f, Threshold: %.3fs, BytesSkipped: %d"),
 					*Property.Key,
 					InPlayerUniqueId,
 					*IPAndPort,
-					TimeSinceLastChange,
+					CurrentTimeSeconds - CachedBitList.ChangedTimeList[OutBitListCount],
 					InRepUpdateDeltaFactor,
 					GPropertyUpdateFrequency,
 					Property.GetSerializedDataSize());
@@ -3495,11 +3515,11 @@ bool FTsRepArchive::ApplyLODFactorAndCheckReliable(const uint64 InPlayerUniqueId
 			if (GIsLODDebugEnabled)
 			{
 				FString IPAndPort = FTsRepUtils::GetIPAndPortFromUniqueNumber(InPlayerUniqueId);
-				UE_LOG(LogTsRep, Log, TEXT("[LOD Revert] Property: %s, Player: [%llu](%s), TimeSinceChange: %.3fs, DeltaFactor: %.2f, Threshold: %.3fs"),
+				UE_LOG(LogTsRep, Log, TEXT("[LOD Revert] Property: %s, Player: [%llu](%s), TimeSinceSend: %.3fs, DeltaFactor: %.2f, Threshold: %.3fs"),
 					*Property.Key,
 					InPlayerUniqueId,
 					*IPAndPort,
-					TimeSinceLastChange,
+					CurrentTimeSeconds - CachedBitList.ChangedTimeList[OutBitListCount],
 					InRepUpdateDeltaFactor,
 					GPropertyUpdateFrequency);
 			}
@@ -3530,7 +3550,7 @@ ETsWriteStatus FTsRepArchive::Write(const uint64 UniqueNetIdRepl, FBitWriter& Wr
 
 ETsWriteStatus FTsRepArchive::WritePrepared(const uint64 UniqueNetIdRepl, FBitWriter& Writer,
 	const bool bApplyAutonomousReliable, const FTsRepPreparedWrite& PreparedWrite,
-	ETsRepDeltaWriteOutcome* OutOutcome TSREP_DEBUG_STR_OUT_PARAM_TAIL)
+	ETsRepDeltaWriteOutcome* OutOutcome TSREP_DEBUG_STR_OUT_PARAM_TAIL, FTsRepWriteBatch* Batch)
 {
 	const bool bValidPreparedTarget = PreparedWrite.IsReadyFor(this, UniqueNetIdRepl);
 	checkf(bValidPreparedTarget,
@@ -3550,12 +3570,12 @@ ETsWriteStatus FTsRepArchive::WritePrepared(const uint64 UniqueNetIdRepl, FBitWr
 	// Shipping also remains safe if a future caller accidentally passes a mismatched value.
 	checkSlow(!NeedSentImmediately(UniqueNetIdRepl));
 	return WriteInternal(UniqueNetIdRepl, Writer, PreparedWrite.bApplyAutonomousReliable, true, OutOutcome
-		TSREP_DEBUG_STR_TAIL(OutDebugStr));
+		TSREP_DEBUG_STR_TAIL(OutDebugStr), Batch);
 }
 
 ETsWriteStatus FTsRepArchive::WriteInternal(const uint64 UniqueNetIdRepl, FBitWriter& Writer,
 	const bool bApplyAutonomousReliable, const bool bRecipientFilterPrepared,
-	ETsRepDeltaWriteOutcome* OutOutcome TSREP_DEBUG_STR_OUT_PARAM_TAIL)
+	ETsRepDeltaWriteOutcome* OutOutcome TSREP_DEBUG_STR_OUT_PARAM_TAIL, FTsRepWriteBatch* Batch)
 {
 	SCOPE_CYCLE_COUNTER(STAT_TsRep_Write);
 #if UE_EDITOR
@@ -3627,7 +3647,39 @@ ETsWriteStatus FTsRepArchive::WriteInternal(const uint64 UniqueNetIdRepl, FBitWr
 		// No Changed, don't need to write.
 		return WriteStatus_None;
 	}
-	FTsRepChangedPropertyIndices ChangedProperties = InnerWrite(CachedBitList.Changed, Writer TSREP_DEBUG_STR_TAIL(OutDebugStr));
+	// Compare the exact post-filter mask, never the pre-filter dirtiness. A
+	// different owner or LOD may need a different set of fields on the same actor.
+	FTsRepWriteBatch::FDelta* Cached = nullptr;
+	uint32 Mask = 0;
+	const int32 FieldCount = CachedBitList.Changed.Num();
+	if (Batch && FieldCount > 0 && FieldCount <= 32 && Writer.GetNumBits() == 0
+#if !UE_BUILD_SHIPPING
+		&& OutDebugStr.IsEmpty() && !FTsRep::Cache().bIsNetProfileEnabled
+#endif
+	)
+	{
+		Mask = CachedBitList.Changed.GetData()[0] & (MAX_uint32 >> (32 - FieldCount));
+		Cached = &Batch->Encoded.FindOrAdd(this);
+	}
+	FTsRepChangedPropertyIndices ChangedProperties;
+	if (Cached && Cached->Bits && Cached->Mask == Mask)
+	{
+		Writer.SerializeBits(Cached->Bytes, Cached->Bits);
+		for (uint32 Pending = Mask; Pending; Pending &= Pending - 1)
+		{
+			ChangedProperties.Add(FMath::CountTrailingZeros(Pending));
+		}
+	}
+	else
+	{
+		ChangedProperties = InnerWrite(CachedBitList.Changed, Writer TSREP_DEBUG_STR_TAIL(OutDebugStr));
+		if (Cached && !Writer.IsError() && Writer.GetNumBytes() <= sizeof(Cached->Bytes))
+		{
+			Cached->Mask = Mask;
+			Cached->Bits = static_cast<uint16>(Writer.GetNumBits());
+			FMemory::Memcpy(Cached->Bytes, Writer.GetData(), Writer.GetNumBytes());
+		}
+	}
 	if (ChangedProperties.Num() == 0)
 	{
 		if (OutOutcome)
@@ -3637,9 +3689,10 @@ ETsWriteStatus FTsRepArchive::WriteInternal(const uint64 UniqueNetIdRepl, FBitWr
 		return WriteStatus_None;
 	}
 	// Save the changed bit and detect whether a Reliable_Always property was written.
+	const double SerializedAt = FPlatformTime::Seconds();
 	for (int32 ChangedIndex : ChangedProperties)
 	{
-		CachedBitList.Set(ChangedIndex, false);
+		CachedBitList.MarkSerialized(ChangedIndex, SerializedAt);
 		if (RetValue == WriteStatus_Success && GetReliableType(ChangedIndex) == ETsRepReliableType::Reliable_Always)
 		{
 			RetValue = WriteStatus_SuccessWithReliableAlways;
@@ -3647,7 +3700,7 @@ ETsWriteStatus FTsRepArchive::WriteInternal(const uint64 UniqueNetIdRepl, FBitWr
 	}
 	InnerDoReliable(UniqueNetIdRepl, bApplyAutonomousReliable, CachedBitList.Changed);
 	DataBitsSent += Writer.GetNumBits();
-	JustPushedList.FindOrAdd(UniqueNetIdRepl) = false;
+	CachedBitList.bJustPushed = false;
 	bJustPushed = false;
 	if (Writer.GetNumBits() == 0)
 	{
@@ -3947,10 +4000,8 @@ FTsRepChangedPropertyIndices FTsRepArchive::InnerWrite(const TBitArray<>& InBitL
 						{
 							if (PropByteSize > 0)
 							{
-								FString StrValue = *Prop.GetValuePtr<FString>();
-								{
-									Writer << StrValue;
-								}
+								FString& StrValue = *Prop.GetValuePtr<FString>();
+								Writer << StrValue;
 								TSREP_DBG_VAL(TEXT("%s:%s,"), *Prop.Key, *StrValue)
 							}
 						}
@@ -4007,7 +4058,7 @@ FTsRepChangedPropertyIndices FTsRepArchive::InnerWrite(const TBitArray<>& InBitL
 					}
 				case NS_Struct:case NS_UStruct:case NS_FRepMovement:
 					{
-						bool bIsAllZero = PropByteSize > 0; // Ignore Empty Bytes.
+						bool bIsAllZero = Prop.Type == NS_Struct && PropByteSize > 0;
 						void* BufferPtr = Prop.Data;
 						for (uint32 i = 0; i < PropByteSize; i++)
 						{
@@ -4238,9 +4289,13 @@ void FTsRepArchive::SetReplicationEvaluationStateForTest(const uint64 InPlayerUn
 	const bool bInHashAcked, const bool bInChanged, const bool bInPendingChange)
 {
 	FChangeListData& ChangeListData = ChangedList.FindOrAdd(InPlayerUniqueId);
-	ChangeListData.Empty(1);
-	ChangeListData.Add(bInChanged);
-	ChangeListData.SetPending(0, bInPendingChange);
+	const int32 NumFields = FMath::Max(1, PropertiesMap.Num());
+	ChangeListData.Empty(NumFields);
+	for (int32 Index = 0; Index < NumFields; ++Index)
+	{
+		ChangeListData.Add(bInChanged);
+		ChangeListData.SetPending(Index, bInPendingChange);
+	}
 	ChangeListData.bHasState = bInHasState;
 	HashAcked.FindOrAdd(InPlayerUniqueId) = bInHashAcked;
 }
@@ -4255,8 +4310,7 @@ void FTsRepArchive::ClearReplicationEvaluationStateForTest(const uint64 InPlayer
 void FTsRepArchive::DebugCheck(const uint64 InUniquePlayerId)
 {
 	if (HashAcked.Contains(InUniquePlayerId) ||
-		ChangedList.Contains(InUniquePlayerId) ||
-		JustPushedList.Contains(InUniquePlayerId))
+		ChangedList.Contains(InUniquePlayerId))
 	{
 		const uint64 ThreadId = FPlatformTLS::GetCurrentThreadId();
 		FString IPAndPort = FTsRepUtils::GetIPAndPortFromUniqueNumber(InUniquePlayerId);
@@ -4276,9 +4330,9 @@ bool FTsRepArchive::HasAnyChanged() const
 {
 	if (bJustPushed) return true;
 
-	for (const auto& Pair : JustPushedList)
+	for (const auto& Pair : ChangedList)
 	{
-		if (Pair.Value)
+		if (Pair.Value.bJustPushed)
 		{
 			return true;
 		}
@@ -4384,7 +4438,7 @@ TArray<uint8> FBlueprintVariableRepData::GetStruct(const UObject* InObj) const
 	FBitWriter Writer(0, true);
 	bool bSuccess = false;
 	if (!Ops || !Ops->NetSerialize(Writer, nullptr, bSuccess, Address) || !bSuccess || Writer.IsError()) return {};
-	return *Writer.GetBuffer();
+	return TArray<uint8>(Writer.GetData(), static_cast<int32>(Writer.GetNumBytes()));
 }
 
 double FBlueprintVariableRepData::GetNumber(const UObject* InObj) const
@@ -4651,10 +4705,9 @@ void FTsRepArchive::RetryPendingPropertyValues()
 			break;
 
 		case NS_String:
-			if (CachedValue.Data.Num() == sizeof(FString))
+			if (CachedValue.StringValue.IsSet())
 			{
-				FString Value = *reinterpret_cast<const FString*>(CachedValue.Data.GetData());
-				PushStr(CachedValue.Key, Value);
+				PushStr(CachedValue.Key, CachedValue.StringValue.GetValue());
 				bPushSuccess = true;
 			}
 			break;

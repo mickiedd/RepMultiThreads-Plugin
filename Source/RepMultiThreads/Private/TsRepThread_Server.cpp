@@ -9,6 +9,7 @@
 #include "TsRepCandidateOrder.h"
 #include "TsRepCandidateWorkGate.h"
 #include "TsRepHandshakeAdmission.h"
+#include "TsRepPacketCompression.h"
 #include "TsRepSendingDataPolicy.h"
 #include "TsRepWireCompat.h"
 #include "RepUtils.h"
@@ -2013,7 +2014,8 @@ void FTsRepRunnable::ReadMessageFromClient(
 				if (AdmissionResult == TsRepHandshakeAdmission::EResult::Admitted &&
 					!AdmissionRuntime->State.BindChallenge(
 						AdmissionHandle,
-						Challenge))
+						Challenge,
+						ClientFeatureBits))
 				{
 					AdmissionRuntime->State.Release(
 						AdmissionHandle, NowSeconds, 0.0);
@@ -2207,6 +2209,7 @@ void FTsRepRunnable::ReadMessageFromClient(
 			uint64 AdmissionGeneration = 0;
 			uint64 PrimarySessionToken = 0;
 			TsRepHandshakeAdmission::FHandle ConsumedAdmissionHandle;
+			uint64 ProvenClientFeatureBits = 0;
 			bool bConsumedChallenge = false;
 			if (bPendingChallenge && bHasActivePrimarySession)
 			{
@@ -2218,7 +2221,8 @@ void FTsRepRunnable::ReadMessageFromClient(
 					WireSessionId,
 					Challenge,
 					FPlatformTime::Seconds(),
-					ConsumedAdmissionHandle);
+					ConsumedAdmissionHandle,
+					&ProvenClientFeatureBits);
 				if (bConsumedChallenge)
 				{
 					AdmissionGeneration = ConsumedAdmissionHandle.Generation;
@@ -2245,7 +2249,8 @@ void FTsRepRunnable::ReadMessageFromClient(
 						OutUniquePlayerId,
 						AdmissionGeneration,
 						PrimarySessionToken,
-						ConsumedAdmissionHandle.RequestNonce))
+						ConsumedAdmissionHandle.RequestNonce,
+						0, 0, ProvenClientFeatureBits))
 				{
 					INC_DWORD_STAT(STAT_TsRepThread_PortValidationInvalidDrops);
 					bReceivedValidMessage = false;
@@ -2853,7 +2858,8 @@ void FTsRepRunnable::DrainDeferredEndpointPublications()
 		if (CreateClientSocket(
 			Candidate.Endpoint, Candidate.PlayerId, Candidate.AdmissionGeneration,
 			Candidate.PrimarySessionToken, Candidate.WireSessionId,
-			Candidate.PreviousGeneration, Candidate.PreviousPrimarySessionToken))
+			Candidate.PreviousGeneration, Candidate.PreviousPrimarySessionToken,
+			Candidate.ClientFeatureBits))
 		{
 			// A lifecycle race may retain the same proof again; only a locally
 			// installed route may fan out the accept command.
@@ -6691,7 +6697,7 @@ bool FTsRepRunnable::WriteToArchiveAndPush(const EServerRawDataType RawDataType,
 	FTsRepArchive* InTsRepArchive, const PLAYER_UNIQUE_TYPE InPlayerUniqueId,
 	const FTsRepNetGUIDPairData& InObjGUIDPairData, const OBJECT_UNIQUE_TYPE InObjectUniqueId,
 	const bool bIgnoreLOD, const bool bUsePreparedWrite,
-	ETsRepArchivePushOutcome* OutPushOutcome, uint64* OutPreparationCycles)
+	ETsRepArchivePushOutcome* OutPushOutcome, uint64* OutPreparationCycles, FTsRepWriteBatch* Batch)
 {
 	SCOPE_CYCLE_COUNTER(STAT_TsRepThread_ServerTickArchive_PushData)
 	if (OutPushOutcome)
@@ -6788,12 +6794,17 @@ bool FTsRepRunnable::WriteToArchiveAndPush(const EServerRawDataType RawDataType,
 
 	// The common no-change / fully-filtered prepared outcomes return above, so only writes that can
 	// serialize (plus exact first-send fallback) pay for a writer allocation.
-	FBitWriter Writer(0, true);
+	// The sender copies the framed bytes before returning. Reuse a bounded
+	// scratch writer so small deltas do not grow a fresh bit buffer per player.
+	TOptional<FBitWriter> LocalWriter;
+	const bool bUseScratch = Batch && Batch->Scratch.GetMaxBits() <= 8192;
+	FBitWriter& Writer = bUseScratch ? Batch->Scratch : LocalWriter.Emplace(256, true);
+	if (bUseScratch) Batch->RewindScratch();
 	ETsRepDeltaWriteOutcome DeltaWriteOutcome = ETsRepDeltaWriteOutcome::NotAttempted;
 	ETsRepDeltaWriteOutcome* DeltaWriteOutcomePtr = OutPushOutcome ? &DeltaWriteOutcome : nullptr;
 	const ETsWriteStatus WriteStatus = PreparedWrite.IsReady()
 		? InTsRepArchive->WritePrepared(InPlayerUniqueId, Writer, bApplyAutonomousReliable,
-			PreparedWrite, DeltaWriteOutcomePtr TSREP_DEBUG_STR_TAIL(DebugStr))
+			PreparedWrite, DeltaWriteOutcomePtr TSREP_DEBUG_STR_TAIL(DebugStr), Batch)
 		: InTsRepArchive->Write(InPlayerUniqueId, Writer, bApplyAutonomousReliable,
 			DeltaWriteOutcomePtr TSREP_DEBUG_STR_TAIL(DebugStr));
 	if (WriteStatus >= WriteStatus_Success)
@@ -7136,6 +7147,7 @@ void FTsRepRunnable::ServerTickObjPlayerTsRepArchive()
 		// a loaded tier thread) purely to be refilled with the same order of magnitude of entries.
 		TSet<uint32> FoundObjKeys;
 		TArray<FObjCandidate> Candidates;
+		FTsRepWriteBatch WriteBatch;
 
 		// [CandidateProfile] Aggregates how many (player, object) pairs this tick actually considered
 		// vs. how many survived relevancy, and how many players were treated as spectators for lack of
@@ -7489,7 +7501,8 @@ void FTsRepRunnable::ServerTickObjPlayerTsRepArchive()
 							bOutNewlyAdded,
 							bPreparedWriteEnabled,
 							bCollectArchive3Diagnostics ? &PushOutcome : nullptr,
-							bCollectArchive3Diagnostics ? &PreparationCycles : nullptr);
+							bCollectArchive3Diagnostics ? &PreparationCycles : nullptr,
+							NumTierPlayers > 1 ? &WriteBatch : nullptr);
 						if (bCollectArchive3Diagnostics)
 						{
 							ProfWriteOutcomes.Record(PushOutcome);
@@ -8853,6 +8866,9 @@ static TAutoConsoleVariable<int32> CVarSendQueuePeerBytes(TEXT("tsrep.SendQueueP
 static TAutoConsoleVariable<int32> CVarSendQueueTotalItems(TEXT("tsrep.SendQueueTotalItems"), 16384, TEXT("Maximum Main outgoing queue items; minimum per-player cap."));
 static TAutoConsoleVariable<int32> CVarSendQueueTotalBytes(TEXT("tsrep.SendQueueTotalBytes"), 64 * 1024 * 1024, TEXT("Maximum Main outgoing payload bytes; minimum per-player cap."));
 static TAutoConsoleVariable<float> CVarSendQueueMaxAge(TEXT("tsrep.SendQueueMaxAgeSeconds"), 5.0f, TEXT("Maximum outgoing/handshake item age; expired essential state retires that endpoint."));
+static TAutoConsoleVariable<bool> CVarTsRepPacketCompression(
+	TEXT("tsrep.PacketCompression"), true,
+	TEXT("Compress live full packets when the client advertises LZ4 and the compressed frame saves at least 16 bytes."));
 static TAutoConsoleVariable<int32> CVarSendDrainItems(TEXT("tsrep.SendDrainItems"), 1024, TEXT("Maximum outgoing plus handshake items promoted per Main tick; minimum 1."));
 static TAutoConsoleVariable<int32> CVarSendDrainBytes(TEXT("tsrep.SendDrainBytes"), 4 * 1024 * 1024, TEXT("Maximum payload bytes promoted per Main tick, plus at most one item; minimum 65535."));
 static TAutoConsoleVariable<int32> CVarRecoveryDrainWork(TEXT("tsrep.RecoveryDrainWork"), 256, TEXT("Maximum deferred-entry checks and retry cache lookups across all clients per sending tick; minimum 4."));
@@ -8961,12 +8977,40 @@ int32 FTsRepRunnable::ServerSend(const uint64 ToPlayerUniqueId, const bool bHasR
 		if (!bShouldDropData)
 		{
 			FTsRepWriter_BunchData FinalPacket;
+			const void* WirePayload = PendingData;
+			SIZE_T WirePayloadSize = PendingDataSize;
+			TsRepPacketCompression::FBlock Compressed;
+			if (WireSessionId != 0 && PendingDataSize >= TsRepPacketCompression::MinPayloadBytes &&
+				CVarTsRepPacketCompression.GetValueOnAnyThread())
+			{
+				const auto* Client = FServerBroadcastClientsData::Get().ServerBroadcastClients.Find(ToPlayerUniqueId);
+				if (Client && (*Client)->GetEndpointGeneration() == EndpointGeneration &&
+					(*Client)->GetPrimarySessionToken() == PrimarySessionToken)
+				{
+					const SIZE_T Encoded = TsRepPacketCompression::Encode(
+						(*Client)->ClientFeatureBits, PendingData, PendingDataSize, Compressed);
+					if (Encoded)
+					{
+						WirePayload = Compressed.Data;
+						WirePayloadSize = Encoded;
+					}
+				}
+			}
+#if UE_BUILD_DEVELOPMENT
+			if (WireSessionId != 0)
+			{
+				++LiveFullPacketCount;
+				CompressedFullPacketCount += WirePayloadSize < PendingDataSize;
+				FullPayloadBytesBefore += PendingDataSize;
+				FullPayloadBytesAfter += WirePayloadSize;
+			}
+#endif
 			// Whole-datagram integrity checksum over the merged bunch payload, verified on the client
 				// after the marker is stripped. When tsrep.PacketCRC.Validate is off we OMIT the 2 CRC bytes
 				// (bWriteCRC=false) to save bandwidth; the marker's flag bit tells the receiver they're
 				// absent, so no header desync. Compute the value only when we're actually going to write it.
 				const bool bWriteCRC = GTsRepPacketCRCValidate;
-				const uint16 FullPacketCRC16 = bWriteCRC ? FTsRepUtils::ComputeDatagramCRC16(PendingData, PendingDataSize) : 0;
+				const uint16 FullPacketCRC16 = bWriteCRC ? FTsRepUtils::ComputeDatagramCRC16(WirePayload, WirePayloadSize) : 0;
 				if (WireSessionId != 0)
 				{
 					FinalPacket.SerializePacketHeader(WireSessionId, FullPacketCRC16, bWriteCRC);
@@ -8976,7 +9020,7 @@ int32 FTsRepRunnable::ServerSend(const uint64 ToPlayerUniqueId, const bool bHasR
 					// Replay is not a live endpoint and intentionally retains the session-less header.
 					FinalPacket.SerializePacketHeader(FullPacketCRC16, bWriteCRC);
 				}
-			FinalPacket.CopyFrom(PendingData, PendingDataSize);
+			FinalPacket.CopyFrom(WirePayload, WirePayloadSize);
 			// Wire trace: PayloadCRC is the CRC of the merged-bunch buffer BEFORE the leading marker
 			// byte is prepended — the same buffer the merge loop describes below. WireCRC (logged at
 			// SendBuffer) covers the buffer WITH the marker. Together they let you follow one datagram:
@@ -9598,15 +9642,22 @@ void FTsRepRunnable::ServerTickSendingData()
 			STAT_TsRepThread_SendingDataPendingDrain,
 			bCollectSendingDataProfile);
 
+		decltype(PendingToSentDataList)::FDelivery Deliveries[32];
+		int32 NextDelivery = 0;
+		int32 NumDeliveries = 0;
 		while (PendingItemsRemaining > 0 && PendingBytesRemaining > 0)
 		{
-		// First try to send the data that has been sent before.
-        bool bExpired = false;
-		FServerSideData* PendingData = PendingToSentDataList.Pop(FPlatformTime::Seconds(), SendQueueLimits.MaxAgeSeconds, bExpired);
-		if (!PendingData)
+		if (NextDelivery == NumDeliveries)
 		{
-			break;
+			NumDeliveries = static_cast<int32>(PendingToSentDataList.PopBatch(Deliveries,
+				FMath::Min<int32>(UE_ARRAY_COUNT(Deliveries), PendingItemsRemaining), PendingBytesRemaining));
+			if (NumDeliveries == 0) break;
+			NextDelivery = 0;
 		}
+		const auto& Delivery = Deliveries[NextDelivery++];
+		FServerSideData* PendingData = Delivery.Data;
+		const bool bExpired = TsRepClientFlowControl::IsExpired(
+			Delivery.Added, FPlatformTime::Seconds(), SendQueueLimits.MaxAgeSeconds);
         --PendingItemsRemaining;
         PendingBytesRemaining -= PendingData->DataSize;
         if (bExpired)
@@ -9817,6 +9868,7 @@ void FTsRepRunnable::ServerTickSendingData()
 
 			// Send Immediately.
 			FTsRepWriter_BunchData MergeWriter;
+			if (MergeBudget.WireBytes <= MAX_uint16) MergeWriter.Reserve(MergeBudget.WireBytes);
 			// Classify the whole carrier before assigning any raw IDs. A single
 			// oversized item uses divided reliability. Resends keep their original ID.
 			const bool bIsFullPacket = IsFullPacket(MergeBudget.WireBytes, ToPlayerUniqueId);
@@ -10191,7 +10243,7 @@ void FTsRepRunnable::PushStr(const OBJECT_UNIQUE_TYPE InObjUniqueID, const FStri
 	}
 #endif
 	SCOPE_CYCLE_COUNTER(STAT_TsRepThread_Push)
-	const uint32 ValueSize = Value.GetAllocatedSize();
+	const uint32 ValueSize = Value.GetCharArray().Num() * sizeof(TCHAR);
 	const auto NewData = new FServerRawData { EServerRawDataType::DataType_ObjSpecify, InObjUniqueID, GetData(Value), ValueSize, Key, NS_String };
 	PendingRawDataList.Push(NewData);
 	STAT_ADDITION(PushingCount, 1)
@@ -10338,7 +10390,7 @@ void FTsRepRunnable::PushStr(const FString& Key, const FString& Value)
 	}
 #endif
 	SCOPE_CYCLE_COUNTER(STAT_TsRepThread_Push)
-	const uint32 ValueSize = Value.GetAllocatedSize();
+	const uint32 ValueSize = Value.GetCharArray().Num() * sizeof(TCHAR);
 	const auto NewData = new FServerRawData { GetData(Value), ValueSize, Key, NS_String };
 	PendingRawDataList.Push(NewData);
 	STAT_ADDITION(PushingCount, 1)
@@ -10443,7 +10495,7 @@ void FTsRepRunnable::PushStr(const FString& Key, const FString& Value, const uin
 	}
 #endif
 	SCOPE_CYCLE_COUNTER(STAT_TsRepThread_Push)
-	const uint32 ValueSize = Value.GetAllocatedSize();
+	const uint32 ValueSize = Value.GetCharArray().Num() * sizeof(TCHAR);
 	const auto NewData = new FServerRawData { EServerRawDataType::DataType_PlayerSpecify, PlayerUniqueId, GetData(Value), ValueSize, Key, NS_String };
 	PendingRawDataList.Push(NewData);
 	STAT_ADDITION(PushingCount, 1)
@@ -10552,7 +10604,7 @@ SIZE_T FTsRepRunnable::PushObjData(const void* Data, const SIZE_T DataSizeBytes,
 	// Only read by the D_BandwidthData record below, which is compiled out in Shipping.
 	const uint32 ObjUniqueId = ObjUniqueIdPtr ? *ObjUniqueIdPtr : 0;
 #endif
-	const FTsRepNetGUIDPairData ObjPairDataFallback = FTsRepNetGUIDPairData::Empty();
+	static const FTsRepNetGUIDPairData ObjPairDataFallback = FTsRepNetGUIDPairData::Empty();
 	const FTsRepNetGUIDPairData& ObjPairData = ObjPairDataPtr ? *ObjPairDataPtr : ObjPairDataFallback;
 
 	FTsRepWriter_ServerSideData TsRepWriter(InDSPort, InGUID);
@@ -10665,16 +10717,12 @@ SIZE_T FTsRepRunnable::PushRawData(const void* Data, const SIZE_T DataSizeBytes,
 	SCOPE_CYCLE_COUNTER(STAT_TsRepThread_Push)
 	IS_TS_REP_THREAD()
 
-	FTsRepWriter_ServerSideData TsRepWriter;
-
 	checkf(InRawDataType != EServerRawDataType::DataType_ObjSpecify &&
 		InRawDataType != EServerRawDataType::DataType_ObjSpecify_Reliable &&
 		InRawDataType != EServerRawDataType::DataType_ObjSpecify1B &&
 		InRawDataType != EServerRawDataType::DataType_ObjSpecify1B_Reliable &&
 		InRawDataType != EServerRawDataType::DataType_ObjSpecify2B &&
 		InRawDataType != EServerRawDataType::DataType_ObjSpecify2B_Reliable, TEXT("%d"), InRawDataType)
-
-	TsRepWriter.CopyFrom(Data, DataSizeBytes);
 
 	if (LOG_DEBUG_ENABLE_WITH_UNIQUE_PLAYER_ID(InPlayerUniqueId))
 	{
@@ -10689,8 +10737,8 @@ SIZE_T FTsRepRunnable::PushRawData(const void* Data, const SIZE_T DataSizeBytes,
 	if (!FTsRep::Thread()[ERepFun_Main]->EnqueueClientSend(
 			InPlayerUniqueId,
 			InRawDataType,
-			TsRepWriter.GetData(),
-			TsRepWriter.GetDataSize(),
+			Data,
+			DataSizeBytes,
 			InPriority,
 			bNeedAcked ? 0 : NO_NEED_RETRY,
 			false,
@@ -10737,7 +10785,7 @@ SIZE_T FTsRepRunnable::PushRawData(const void* Data, const SIZE_T DataSizeBytes,
 	}
 #endif
 
-	return TsRepWriter.GetDataSize();
+	return DataSizeBytes;
 }
 
 void FTsRepRunnable::PushDataAfterHandshakeFinish(FServerSideData*& PendingData)
@@ -10855,7 +10903,8 @@ bool FTsRepRunnable::CreateClientSocket(
 	const uint64 PrimarySessionToken,
 	const uint64 WireSessionId,
 	const uint64 ExpectedPreviousGeneration,
-	const uint64 ExpectedPreviousPrimarySessionToken)
+	const uint64 ExpectedPreviousPrimarySessionToken,
+	const uint64 ClientFeatureBits)
 {
 	IS_TS_REP_THREAD()
 
@@ -10908,6 +10957,7 @@ bool FTsRepRunnable::CreateClientSocket(
 			Candidate.WireSessionId = WireSessionId;
 			Candidate.PreviousGeneration = RequiredPreviousGeneration;
 			Candidate.PreviousPrimarySessionToken = RequiredPreviousPrimarySessionToken;
+			Candidate.ClientFeatureBits = ClientFeatureBits;
 			DeferredEndpointPublications.Add(UniquePlayerId, MoveTemp(Candidate));
 			return true;
 		}
@@ -10970,6 +11020,7 @@ bool FTsRepRunnable::CreateClientSocket(
 				UniquePlayerId, AdmissionGeneration, PrimarySessionToken);
 			return false;
 		}
+		BroadcastClients.ServerBroadcastClients.FindChecked(UniquePlayerId)->ClientFeatureBits = ClientFeatureBits;
 		RecentlyDisconnectClientConnections.Remove(UniquePlayerId);
 		NoSocketResyncDispatched.Remove(UniquePlayerId);
 		// A fresh endpoint proof is a reliability-session boundary. The client clears both packet

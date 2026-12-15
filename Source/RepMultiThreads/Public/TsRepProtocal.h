@@ -102,7 +102,8 @@ struct REPMULTITHREADS_API FTsRepWriter_ServerSideData : FTsRepWriter
 
 struct REPMULTITHREADS_API FTsRepReader_ServerSideData : FTsRepReader
 {
-	FTsRepReader_ServerSideData(const void* InData, const SIZE_T InSize) : FTsRepReader(InData, InSize)
+	FTsRepReader_ServerSideData(const void* InData, const SIZE_T InSize, const bool bCopyData = true)
+		: FTsRepReader(InData, InSize, bCopyData)
 	{
 
 	}
@@ -289,7 +290,8 @@ struct REPMULTITHREADS_API FTsRepReader_RouterData : FTsRepReader
 
 struct REPMULTITHREADS_API FTsRepReader_BunchData : FTsRepReader
 {
-	FTsRepReader_BunchData(const void* InData, const SIZE_T InSize) : FTsRepReader(InData, InSize)
+	FTsRepReader_BunchData(const void* InData, const SIZE_T InSize, const bool bCopyData = true)
+		: FTsRepReader(InData, InSize, bCopyData)
 	{
 
 	}

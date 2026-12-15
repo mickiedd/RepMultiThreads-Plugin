@@ -33,6 +33,7 @@ namespace TsRepHandshakeAdmission
 		FGuid Challenge;
 		bool bActive = false;
 		bool bChallengeSent = false;
+		uint64 ClientFeatureBits = 0;
 	};
 
 	// Immutable identity for one admitted endpoint-validation attempt. Every delayed callback must
@@ -284,7 +285,8 @@ namespace TsRepHandshakeAdmission
 
 		bool BindChallenge(
 			const FHandle& Handle,
-			const FGuid& Challenge)
+			const FGuid& Challenge,
+			const uint64 ClientFeatureBits = 0)
 		{
 			FAttempt* Attempt = Attempts.Find(Handle.ClientKey);
 			if (!Attempt || !Matches(*Attempt, Handle) || !Attempt->bActive ||
@@ -293,6 +295,7 @@ namespace TsRepHandshakeAdmission
 				return false;
 			}
 			Attempt->Challenge = Challenge;
+			Attempt->ClientFeatureBits = ClientFeatureBits;
 			Attempt->ChallengeExpiresAtSeconds = 0.0;
 			Attempt->bChallengeSent = false;
 			return true;
@@ -353,9 +356,11 @@ namespace TsRepHandshakeAdmission
 			const uint64 ReceivedWireSessionId,
 			const FGuid& Challenge,
 			const double NowSeconds,
-			FHandle& OutHandle)
+			FHandle& OutHandle,
+			uint64* OutClientFeatureBits = nullptr)
 		{
 			OutHandle = {};
+			if (OutClientFeatureBits) *OutClientFeatureBits = 0;
 			FAttempt* Attempt = Attempts.Find(ClientKey);
 			if (!Attempt || !Attempt->bChallengeSent || !Challenge.IsValid() ||
 				Attempt->RequestedEndpoint != SourceEndpoint ||
@@ -373,6 +378,7 @@ namespace TsRepHandshakeAdmission
 				Attempt->RequestNonce,
 				Attempt->Generation,
 				Attempt->PrimarySessionToken};
+			if (OutClientFeatureBits) *OutClientFeatureBits = Attempt->ClientFeatureBits;
 			Attempt->Challenge.Invalidate();
 			Attempt->ChallengeExpiresAtSeconds = 0.0;
 			Attempt->bChallengeSent = false;

@@ -31,6 +31,14 @@ net.Iris.UseIrisReplication=0
 
 The default primary UDP port is 7777. The worker binds a loopback UDP port equal to the actual game port plus 10000. The router binds UDP 9527 by default and advertises its port to clients. Use `-TsRepRouterPort=<port>` to override it. Choose three distinct ports and keep the game port at or below 55535. For IPv6, see the `-IPv6` launch settings in [Tests/Run.ps1](Tests/Run.ps1).
 
+## Scheduling and packet compression
+
+The game thread signals workers after comparing properties and publishing the current frame. Producers signal the send worker at the end of a batch. Timers still service sockets, deferred state and retries. The default `tsrep.MaxTsPendingTickRate=0.1` allows a pending pass every 100 ms. Set it to `0` on a latency-sensitive server to allow a pass each published frame. The separate property frequency limiter measures time since the last serialization for each recipient. The 1 Hz native actor scan applies to both settings.
+
+Within one worker pass, clients with the same filtered change mask can reuse the encoded bytes for small updates. Each recipient keeps independent relevancy, ownership, frequency, reliability and queue state. When the local process owns the public router port, it submits the outgoing batch before checking its loopback socket. That lets the router validate and forward a packet in the same tick.
+
+Live clients advertise optional LZ4 support during connection setup. The server uses the engine's bundled codec for full packets of at least 160 payload bytes when the encoded form saves at least 16 bytes including the compression header. Replays, divided packets and clients without that capability use the original format. Each packet decodes independently. Set `tsrep.PacketCompression=0` on the server to disable encoding. Changing this setting requires no change to the receiver.
+
 ## Replicate a spawned actor
 
 Derive from `ATsActorBase` in `TsActorBase.h` and set `bReplicates = true` in the constructor. Declare reflected fields and optional local, parameterless notification functions. Leave the plugin-managed fields out of Unreal's normal lifetime property list to avoid sending them twice.
@@ -86,7 +94,7 @@ The first command creates a minimal project from [Tests/Host](Tests/Host), copie
 
 Each client owns one probe actor and observes every other probe. The initial snapshot and five updates produce 2,400 actor checks across 20 clients. A round advances only after the server validates every client's session identity, owner stamp and checksum. The final multicast triggers a second check of the last state and notification counts.
 
-- Actor fields cover change detection, explicit pushes, 64-bit values, Unicode and empty strings, owner-only, skip-owner and never-replicated data. The game instance separately checks one global value and one private value per client.
+- Actor fields cover change detection, explicit pushes, 64-bit values, Unicode and empty strings, owner-only, skip-owner and never-replicated data. A three-byte native `NetSerialize` struct alternates between nonzero data and an all-zero reset. The clients check both fields and count every notification. The game instance separately checks one global value and one private value per client.
 - RPC checks cover reliable client reports, directed replies, full and skip-owner multicasts, a parameterless finish call and an unreliable multicast pulse. The pulse check assumes lossless loopback. Unreliable delivery is not guaranteed on a lossy network.
 - Development runs use `-RmtTraceWorkers` to record the first successful operation on each path. The runner matches live thread IDs to per-player serialization on four workers, global and private variable dispatch, RPC dispatch, network sends and receives, and RPC statistics. Each client's receiver must process both properties and RPCs. These trace points compile out of Shipping builds.
 
@@ -96,13 +104,13 @@ The runtime test uses `UnrealEditor.exe -server` and `-game` with the null rende
 
 ## Compare stock Unreal replication with the plugin
 
-See the [20-client comparison](Tests/Results/UE58-Win64-20Clients.md) and the [earlier five-client results](Tests/Results/UE58-Win64.md). The earlier build ran native actor replication every server frame in both modes.
+See the [optimized 20-client comparison](Tests/Results/UE58-Win64-Optimized.md) for before-and-after results, worker CPU costs and compression measurements. The [previous 20-client run](Tests/Results/UE58-Win64-20Clients.md) used the same 1 Hz native pass. The [earlier five-client run](Tests/Results/UE58-Win64.md) ran the native actor pass every server frame in both modes.
 
 Build a fresh Win64 test host with the sources from this revision. The benchmark uses the same headless Development Editor binary and map for every run. Each load must have at least one actor per client.
 
 ```powershell
 .\Tests\Run.ps1 -Stage Build -EngineRoot D:\UE_5.8 -ProjectDir C:\Temp\RmtBench
-.\Tests\Benchmark.ps1 -ProjectDir C:\Temp\RmtBench -ClientCount 20 -Modes Workers,Native,WorkersTick -Pairs 2 -Loads '20,100,300' -Hz 10 -Seconds 10
+.\Tests\Benchmark.ps1 -ProjectDir C:\Temp\RmtBench -ClientCount 20 -Modes WorkersTick,Native,Workers -Pairs 2 -Loads '20,100,300' -Hz 10 -Seconds 10
 $Results = Get-ChildItem C:\Temp\RmtBench\Saved\Benchmarks -Directory | Sort-Object Name -Descending | Select-Object -First 1
 python .\Tests\SummarizeBenchmark.py $Results.FullName
 ```
@@ -116,6 +124,8 @@ python .\Tests\SummarizeBenchmark.py $Results.FullName
 The pending interval override applies only to the selected benchmark processes. The benchmark verifies the driver and worker count, records native actor passes using Unreal's replication frame counter during each flush, and cross-checks the plugin driver's own count. The stock IP driver must make one pass per server frame. The worker driver must average 0.8–1.2 native passes/s in a ten-second measurement. The benchmark disables plugin profiling, caps clients at 60 FPS, and records actual server FPS, per-connection network speed, and background CPU activity.
 
 For a separate check of how the property frequency limiter affects intermediate updates, run the same benchmark with `-Modes Workers -DisableFrequencyLimit`. This leaves the pending interval at 100 ms and applies `tsrep.IsReplicationFrequencyLimitationEnabled=0` to the benchmark processes.
+
+To isolate packet compression, repeat with `-Modes WorkersTick -Pairs 1 -DisableCompression`. The summarizer writes `worker-cycles.csv` with timed CPU cycles by worker group and `compression.csv` with full-packet payload sizes across the entire run, including setup. Use `runs.csv` for timed traffic across both transports. Older captures without the new diagnostic log lines remain readable.
 
 For every load, the server prepares always-relevant actors in batches of eight per tick. Each client verifies its owned actor and the initial state of the whole set before a two-second warm-up. Every update changes three 32-bit integers and one 64-bit timestamp per actor. The server also multicasts one reliable message per group of up to 20 actors. Each client validates the payload and returns a reliable echo through its own actor. The server keeps sending at the requested rate independently of those replies. The clients check all final field values and the benchmark requires every reliable message and echo.
 

@@ -6,6 +6,7 @@
 #include "Structs/ISerializableNetData.h"
 #include "TsRepBitReader.h"
 #include "TsRepDebugStr.h"
+#include "Serialization/BitWriter.h"
 #include "TsRepArchive.generated.h"
 
 #ifdef REP_DEBUG_ENABLED
@@ -245,10 +246,12 @@ struct REPMULTITHREADS_API FChangeListData
 	TBitArray<> PendingChange; // For ApplyLOD use...
 	// Property indices are dense and stable for the lifetime of an archive. A TMap here paid a
 	// hash lookup for every property/player LOD evaluation despite never using sparse keys.
+	// Last serialized change per player, or zero before the first send.
 	TArray<double> ChangedTimeList;
 	// This state always belongs to the same player entry as Changed/PendingChange. Keeping it here
 	// avoids the former linear search through FTsRepArchive::HasStateList on every Write attempt.
 	bool bHasState = false;
+	bool bJustPushed = false;
 	// AddNetType limits an archive to fewer than 256 properties, so uint16 leaves ample headroom.
 	// Keeping exact set-bit counts turns the per-(player, object) work gate into O(1); previously both
 	// predicates scanned their complete bit arrays for every candidate, including the clean case.
@@ -279,7 +282,7 @@ struct REPMULTITHREADS_API FChangeListData
 	{
 		Changed.Add(bInChanged);
 		PendingChange.Add(false);
-		ChangedTimeList.Add(bInChanged ? FPlatformTime::Seconds() : 0.0);
+		ChangedTimeList.Add(0.0);
 		if (bInChanged)
 		{
 			check(ChangedCount < MAX_uint16);
@@ -290,15 +293,21 @@ struct REPMULTITHREADS_API FChangeListData
 	void Set(int32 Index, bool bInChanged)
 	{
 		check(Index >= 0 && Index < Changed.Num());
-		// Only a clean property starts a new wait. Updates to a deferred value
-		// must retain its age so continuous writes cannot postpone it forever.
-		if (bInChanged && !Changed[Index] && !PendingChange[Index])
-		{
-			ChangedTimeList[Index] = FPlatformTime::Seconds();
-		}
 		SetTrackedBit(Changed, ChangedCount, Index, bInChanged);
 		SetTrackedBit(PendingChange, PendingChangeCount, Index, false);
 		CheckTrackedCountsSlow();
+	}
+	void MarkSerialized(int32 Index, double Now)
+	{
+		Set(Index, false);
+		ChangedTimeList[Index] = Now;
+	}
+	bool ShouldDefer(int32 Index, double Now, float Factor, float Interval) const
+	{
+		// Gate the interval between sends. Waiting from the first dirty mark
+		// would add another worker pass even after a long period of inactivity.
+		const double LastSent = ChangedTimeList[Index];
+		return (LastSent > 0.0 || Factor <= 0.0f) && (Now - LastSent) * Factor < Interval;
 	}
 	void SetPending(int32 Index, bool bInChanged)
 	{
@@ -330,6 +339,7 @@ struct REPMULTITHREADS_API FChangeListData
 		PendingChange.Empty(ExpectedNumBits);
 		ChangedTimeList.Empty(ExpectedNumBits);
 		bHasState = false;
+		bJustPushed = false;
 		ChangedCount = 0;
 		PendingChangeCount = 0;
 		CheckTrackedCountsSlow();
@@ -372,6 +382,27 @@ private:
 };
 
 struct FTsRepArchive;
+
+// Only valid for one uninterrupted traversal of pinned object archives on
+// one player worker. All recipients still run their own filters and ACK logic.
+struct FTsRepWriteBatch
+{
+	struct FDelta
+	{
+		uint32 Mask = 0;
+		uint16 Bits = 0;
+		uint8 Bytes[64];
+	};
+	TMap<const FTsRepArchive*, FDelta> Encoded;
+	FBitWriter Scratch{256, true};
+	void RewindScratch()
+	{
+		// Only the written bits change on this dedicated serializer. Keep its
+		// archive settings and clear the last recipient's bytes, including padding.
+		if (Scratch.IsError()) Scratch.Reset();
+		else FBitWriterMark().Pop(Scratch);
+	}
+};
 
 // Value-only proof that one archive/player change list has already passed the legacy recipient
 // filter. Consume it immediately with WritePrepared; it intentionally carries no pointer into the
@@ -704,7 +735,7 @@ protected:
 struct REPMULTITHREADS_API FTsRepWriter
 {
     explicit FTsRepWriter() = default;
-    ~FTsRepWriter() { Clear();Reset(); }
+    ~FTsRepWriter() { Clear(); }
 
 public:
 
@@ -801,17 +832,17 @@ public:
 		static constexpr SIZE_T ValueSize = sizeof(DecayedType);
 		Reserve(Pos + ValueSize);
 		// Reserve may have refused to grow (overflow). Never write past the buffer.
-		if (bOverflowed || FMemory::GetAllocSize(Buffer) < Pos + ValueSize)
+		if (bOverflowed)
 		{
 			return *this;
 		}
 		if constexpr (std::is_trivially_copyable_v<DecayedType>)
 		{
-			FMemory::Memcpy(static_cast<uint8*>(Buffer) + Pos, &Value, ValueSize);
+			FMemory::Memcpy(GetBuffer() + Pos, &Value, ValueSize);
 		}
 		else
 		{
-			new (static_cast<uint8*>(Buffer) + Pos) DecayedType(Value);
+			new (GetBuffer() + Pos) DecayedType(Value);
 			ObjectPlacement Placement;
 			Placement.Position = Pos;
 			Placement.Size = ValueSize;
@@ -847,17 +878,17 @@ public:
 			static constexpr SIZE_T ValueSize = sizeof(DecayedType);
 			Reserve(Pos + ValueSize);
 			// Reserve may have refused to grow (overflow). Never write past the buffer.
-			if (bOverflowed || FMemory::GetAllocSize(Buffer) < Pos + ValueSize)
+			if (bOverflowed)
 			{
 				return *this;
 			}
 			if constexpr (std::is_trivially_copyable_v<DecayedType>)
 			{
-				FMemory::Memcpy(static_cast<uint8*>(Buffer) + Pos, &Value, ValueSize);
+				FMemory::Memcpy(GetBuffer() + Pos, &Value, ValueSize);
 			}
 			else
 			{
-				new (static_cast<uint8*>(Buffer) + Pos) DecayedType(std::forward<T>(Value));
+				new (GetBuffer() + Pos) DecayedType(std::forward<T>(Value));
 				// Track non-trivially-copyable objects for proper destruction
 				ObjectPlacement Placement;
 				Placement.Position = Pos;
@@ -883,6 +914,13 @@ public:
 
 	FTsRepWriter& SerializeString(const FString& Value)
 	{
+		// FMemoryWriter encodes a default empty FString as a zero int32.
+		// This is the usual object diagnostics field on every outbound update.
+		if (Value.GetCharArray().Num() == 0)
+		{
+			*this << uint16(sizeof(int32)) << int32(0);
+			return *this;
+		}
 		TArray<uint8> MemoryBuffer;
         MemoryBuffer.Reserve(Value.Len() * sizeof(TCHAR));
 		FMemoryWriter MemoryWriter(MemoryBuffer);
@@ -908,7 +946,7 @@ public:
 	}
 	void Reserve(SIZE_T Count)
 	{
-        if (Count > Pos)
+        if (Count > Capacity && !bOverflowed)
         {
             ExpandBuffer(Count - Pos);
         }
@@ -923,7 +961,10 @@ public:
 	FTsRepWriter& CopyFrom(const void* InOtherData, SIZE_T InOtherDataSize);
 	void* GetData() const;
 	void* GetData(SIZE_T InPosition) const;
-	uint8* GetBuffer() const;
+	FORCEINLINE uint8* GetBuffer() const
+	{
+		return HeapBuffer ? HeapBuffer : (Capacity ? InlineBytes : nullptr);
+	}
 	void* GetClonedData() const;
 	SIZE_T GetDataSize() const;
 	void SaveToFile(const FString& InFileName, const FString& InFileExt) const;
@@ -942,7 +983,11 @@ public:
 protected:
 	void* ExpandBuffer(SIZE_T InSizeToExpand);
 	void Clear();
-	void* Buffer = nullptr;
+	// Never keep a pointer to our own storage. Writers in the per-peer maps
+	// can be relocated when a TMap grows.
+	alignas(16) mutable uint8 InlineBytes[64];
+	uint8* HeapBuffer = nullptr;
+	SIZE_T Capacity = 0;
 	int32 Pos = 0;
 	uint8 BitBuffer = 0;
 	int32 BitPos = 0;  // Current bit position within BitBuffer (0-7)
@@ -1116,7 +1161,7 @@ struct REPMULTITHREADS_API FTsRepArchive
 		ETsRepDeltaWriteOutcome* OutOutcome TSREP_DEBUG_STR_OUT_PARAM_TAIL);
 	ETsWriteStatus WritePrepared(const uint64 UniqueNetIdRepl, FBitWriter& Writer,
 		bool bApplyAutonomousReliable, const FTsRepPreparedWrite& PreparedWrite,
-		ETsRepDeltaWriteOutcome* OutOutcome TSREP_DEBUG_STR_OUT_PARAM_TAIL);
+		ETsRepDeltaWriteOutcome* OutOutcome TSREP_DEBUG_STR_OUT_PARAM_TAIL, FTsRepWriteBatch* Batch = nullptr);
 	bool UniversalWrite(TBitArray<>& InBitList, FBitWriter& Writer TSREP_DEBUG_STR_OUT_PARAM_TAIL);
 	FTsRepChangedPropertyIndices InnerWrite(const TBitArray<>& InBitList, FBitWriter& Writer TSREP_DEBUG_STR_OUT_PARAM_TAIL);
 	TBitArray<> GenerateFullChangedBits();
@@ -1372,12 +1417,11 @@ private:
 	bool InitChangedList(uint64 UniquePlayerId);
 	ETsWriteStatus WriteInternal(const uint64 UniqueNetIdRepl, FBitWriter& Writer,
 		bool bApplyAutonomousReliable, bool bRecipientFilterPrepared,
-		ETsRepDeltaWriteOutcome* OutOutcome TSREP_DEBUG_STR_OUT_PARAM_TAIL);
+		ETsRepDeltaWriteOutcome* OutOutcome TSREP_DEBUG_STR_OUT_PARAM_TAIL, FTsRepWriteBatch* Batch = nullptr);
 	void MarkChanged(int32 Index);
-	void MarkChanged(uint64 UniquePlayerId, int32 Index);
 	void MarkEverChanged(int32 Index);
 	template<class T>
-	bool PushT(const FString& Key, T Value);
+	FTsRepPropertyInfo* PushT(const FString& Key, const T& Value);
 
 	template<class T>
 	T* GetPtrT(const FString& Key);
@@ -1385,10 +1429,6 @@ private:
 	void* GetBufferValue(const FString& Key);
 
 	void* GetBufferValue(const FString& Key, SIZE_T& OutDataSize);
-
-	void SetBufferValue(const FString& Key, const void* InData, const SIZE_T InDataSize);
-
-	int32 GetIndex(const FString& Key);
 
 	FString GetKey(uint8 Index) const;
 
@@ -1460,6 +1500,7 @@ private:
 		FString Key;
 		ETsNetSerializationParamType Type;
 		TArray<uint8> Data;
+		TOptional<FString> StringValue;
 		double CachedTime;
 
 		FCachedPropertyValue()
@@ -1470,8 +1511,6 @@ private:
 	TArray<FCachedPropertyValue> PendingPropertyValues;
 
 	bool WasChanged(const uint64 NewPlayer);
-
-	TMap<uint64, bool> JustPushedList;
 
 	bool bJustPushed = false;
 
