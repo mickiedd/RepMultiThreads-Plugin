@@ -3,8 +3,10 @@
 #include "HAL/PlatformTime.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
+#include "GameFramework/GameSession.h"
 #include "GameFramework/SpectatorPawn.h"
 #include "GameNetConnection.h"
+#include "GameNetDriver.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformTLS.h"
@@ -26,6 +28,14 @@ int32 ClientCount()
 }
 
 constexpr int32 LastRound = 6;
+constexpr int32 MaxSmokeClients = 60;
+constexpr int32 ImmediateProbeCount = 20;
+constexpr int32 ProbeBatchSize = 8;
+// Keep the unreliable pulse check below a full 60-way fanout burst.
+// The benchmark has its own independent real-time scheduler.
+constexpr int32 MaxProbeRecipientsPerBatch = 240;
+constexpr int32 CodeBase = 59000;
+static_assert(CodeBase + MaxSmokeClients * 100 + LastRound <= MAX_uint16);
 constexpr uint64 StampBase = 0x123456789ABCDEF0ull; // Above the exact integer range of double.
 
 uint64 StampFor(int32 Slot, int32 Round)
@@ -58,6 +68,11 @@ void RegisterVariables()
 
 void CheckStopFile()
 {
+	// Keep filesystem work independent of the frame rate on uncapped peers.
+	static double NextCheck = 0.0;
+	const double Now = FPlatformTime::Seconds();
+	if (Now < NextCheck) return;
+	NextCheck = Now + 0.1;
 	if (IFileManager::Get().FileExists(*StopFile()))
 	{
 		FPlatformMisc::RequestExit(false);
@@ -142,7 +157,7 @@ void ARmtProbe::Advance()
 	Label = LabelFor(Slot, Sequence);
 	PackedState.Value = bEnabled ? 0 : uint16(Slot * 100 + Sequence);
 	PackedState.Tag = bEnabled ? 0 : uint8(Sequence);
-	Code = uint16(60000 + ServerOnly);
+	Code = uint16(CodeBase + ServerOnly);
 	OwnerValue = 10000 + ServerOnly;
 	ObserverValue = 20000 + ServerOnly;
 	if (Sequence > 1)
@@ -216,7 +231,7 @@ bool ARmtProbe::Received(int32 Round, bool bOwner) const
 {
 	const int32 Value = Slot * 100 + Round;
 	return !HasAuthority() && ServerOnly == 0 && Sequence == Round && Stamp == StampFor(Slot, Round) &&
-		bEnabled == (Round % 2 == 0) && Label == LabelFor(Slot, Round) && Code == 60000 + Value &&
+		bEnabled == (Round % 2 == 0) && Label == LabelFor(Slot, Round) && Code == CodeBase + Value &&
 		PackedState.Value == (bEnabled ? 0 : Value) && PackedState.Tag == (bEnabled ? 0 : Round) &&
 		OwnerValue == (bOwner ? 10000 + Value : 0) && ObserverValue == (bOwner ? 0 : 20000 + Value) &&
 		AnnouncedRound == Round && PulseRound == Round &&
@@ -342,6 +357,13 @@ void ARmtGameMode::BeginPlay()
 {
 	Super::BeginPlay();
 	if (StopFile().IsEmpty() || !IsRunningDedicatedServer()) return;
+	if (ClientCount() < 2 || ClientCount() > MaxSmokeClients || !GameSession ||
+		(GameSession->MaxPlayers > 0 && GameSession->MaxPlayers < ClientCount()))
+	{
+		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Requested clients=%d session capacity=%d"),
+			ClientCount(), GameSession ? GameSession->MaxPlayers : 0);
+		return;
+	}
 	if (!Cast<UGameNetDriver>(GetWorld()->GetNetDriver()) || !FTsRep::IsValid() || !VerifyWorkers())
 	{
 		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Replication driver or workers unavailable"));
@@ -355,13 +377,26 @@ void ARmtGameMode::PostLogin(APlayerController* NewPlayer)
 {
 	Super::PostLogin(NewPlayer);
 	if (StopFile().IsEmpty() || !IsRunningDedicatedServer()) return;
-	if (Probes.Num() >= ClientCount())
+	if (Controllers.Num() >= ClientCount())
 	{
 		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Unexpected extra connection"));
 		return;
 	}
+	Controllers.Add(NewPlayer);
+	// Keep the late-join snapshot exercise. In large sessions, avoid
+	// opening every actor channel on the last client's first native pass.
+	if (Controllers.Num() <= ImmediateProbeCount) SpawnProbe(NewPlayer);
+}
+
+void ARmtGameMode::SpawnProbe(APlayerController* ProbeOwner)
+{
+	if (!IsValid(ProbeOwner))
+	{
+		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Lost a player during setup"));
+		return;
+	}
 	FActorSpawnParameters Params;
-	Params.Owner = NewPlayer;
+	Params.Owner = ProbeOwner;
 	ARmtProbe* Probe = GetWorld()->SpawnActor<ARmtProbe>(Params);
 	if (!Probe)
 	{
@@ -376,7 +411,46 @@ void ARmtGameMode::PostLogin(APlayerController* NewPlayer)
 void ARmtGameMode::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
-	if (!StopFile().IsEmpty()) CheckStopFile();
+	if (StopFile().IsEmpty()) return;
+	CheckStopFile();
+	if (Controllers.Num() != ClientCount()) return;
+	if (Probes.Num() < ClientCount())
+	{
+		const UGameNetDriver* Driver = Cast<UGameNetDriver>(GetWorld()->GetNetDriver());
+		if (!Driver || Driver->GetNativeReplicationPasses() == LastSetupPass) return;
+		LastSetupPass = Driver->GetNativeReplicationPasses();
+		const int32 End = FMath::Min(Probes.Num() + ProbeBatchSize, ClientCount());
+		for (int32 Index = Probes.Num(); Index < End; ++Index) SpawnProbe(Controllers[Index]);
+	}
+	else if (NextPublishIndex != INDEX_NONE && FPlatformTime::Seconds() >= NextPublishTime)
+	{
+		PublishBatch();
+	}
+}
+
+void ARmtGameMode::PublishBatch()
+{
+	// Each probe fans out to every client. Spread large rounds across
+	// multiple worker passes while retaining the full all-client barrier.
+	const int32 Batch = FMath::Clamp(MaxProbeRecipientsPerBatch / ClientCount(), 1, ProbeBatchSize);
+	const int32 End = ClientCount() <= ImmediateProbeCount ? Probes.Num()
+		: FMath::Min(NextPublishIndex + Batch, Probes.Num());
+	while (NextPublishIndex < End)
+	{
+		ARmtProbe* Probe = Probes[NextPublishIndex++];
+		if (bPublishingFinish) Probe->Confirm();
+		else Probe->Advance();
+	}
+	if (NextPublishIndex != Probes.Num())
+	{
+		NextPublishTime = FPlatformTime::Seconds() + 0.16;
+		return;
+	}
+	NextPublishIndex = INDEX_NONE;
+	if (bPublishingFinish)
+	{
+		UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_SERVER_PASS clients=%d rounds=%d"), ClientCount(), LastRound);
+	}
 }
 
 void ARmtGameMode::ReceiveReport(ARmtController* Controller, uint64 WireSession, uint64 ReceivedStamp, uint64 VisibleSum)
@@ -392,7 +466,7 @@ void ARmtGameMode::ReceiveReport(ARmtController* Controller, uint64 WireSession,
 		ExpectedSum += uint64(Probe->Slot) * (bOwner ? Probe->OwnerValue : Probe->ObserverValue);
 	}
 	FTsRepEndpointLifecycleState Route;
-	if (Probes.Num() != ClientCount() || !Owned || !Player || !WireSession || ReceivedStamp != Owned->Stamp ||
+	if (NextPublishIndex != INDEX_NONE || Probes.Num() != ClientCount() || !Owned || !Player || !WireSession || ReceivedStamp != Owned->Stamp ||
 		VisibleSum != ExpectedSum ||
 		!FTsRep::Cache().GetEndpointLifecycleState(Player, Route) || !Route.bRouteActive ||
 		Route.PrimarySessionToken != Connection->TsRepPrimarySessionToken || Route.WireSessionId != WireSession ||
@@ -407,13 +481,12 @@ void ARmtGameMode::ReceiveReport(ARmtController* Controller, uint64 WireSession,
 	UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_REPORT player=%llu wire=%llu round=%d owner=%d"), Player, WireSession, Owned->Sequence, Owned->Slot);
 	if (ReportedThisRound.Num() != ClientCount()) return;
 
-	if (Owned->Sequence == LastRound)
+	bPublishingFinish = Owned->Sequence == LastRound;
+	if (!bPublishingFinish)
 	{
-		for (ARmtProbe* Probe : Probes) Probe->Confirm();
-		UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_SERVER_PASS clients=%d rounds=%d"), ClientCount(), LastRound);
-		return;
+		ReportedThisRound.Reset();
+		FTsRep::Thread()[ERepFun_Variables]->PushNumber(TEXT("GlobalRound"), Owned->Sequence + 1);
 	}
-	ReportedThisRound.Reset();
-	FTsRep::Thread()[ERepFun_Variables]->PushNumber(TEXT("GlobalRound"), Owned->Sequence + 1);
-	for (ARmtProbe* Probe : Probes) Probe->Advance();
+	NextPublishIndex = 0;
+	PublishBatch();
 }

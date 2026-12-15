@@ -250,7 +250,7 @@ FString FRmtBenchMetrics::Finish(double& OutBeginSeconds, double& OutEndSeconds)
 	const double Scale = 100. / (Seconds * 10000000.);
 	OutBeginSeconds = Begin.Seconds;
 	OutEndSeconds = End.Seconds;
-	return FString::Printf(TEXT("%.6f,%d,%.3f,%s,%s,%.4f,%.4f,%llu,%llu,%llu,%llu,%.3f,%.3f,%llu,%.6f"),
+	return FString::Printf(TEXT("%.6f,%d,%.6f,%s,%s,%.4f,%.4f,%llu,%llu,%llu,%llu,%.3f,%.3f,%llu,%.6f"),
 		Seconds, State->Frames, State->Frames / Seconds, *Summary(State->WorldMs), *Summary(State->FlushMs),
 		(End.ProcessTime - Begin.ProcessTime) * Scale, (End.ThreadTime - Begin.ThreadTime) * Scale,
 		End.PrimaryBytes - Begin.PrimaryBytes, End.PrimaryPackets - Begin.PrimaryPackets,

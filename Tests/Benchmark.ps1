@@ -3,7 +3,11 @@ param(
     [Parameter(Mandatory)] [string] $ProjectDir,
     [string] $EngineRoot = 'D:\UE_5.8',
     [string[]] $Modes = @('Native', 'Workers', 'WorkersTick'),
-    [ValidateRange(2, 20)] [int] $ClientCount = 5,
+    [ValidateRange(2, 60)] [int] $ClientCount = 5,
+    [switch] $Uncapped,
+    [switch] $StagedClients,
+    [long] $ServerCpuMask = 0,
+    [long] $ClientCpuMask = 0,
     [ValidateRange(1, 1000)] [int] $Pairs = 2,
     [ValidateRange(1, 3600)] [int] $Seconds = 10,
     [string[]] $Loads = '20,100',
@@ -18,6 +22,8 @@ param(
     [ValidateRange(1, 86400)] [int] $TimeoutSeconds = 600
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\Headless.ps1"
+$ProjectDir = [IO.Path]::GetFullPath($ProjectDir)
 $Project = (Resolve-Path -LiteralPath (Join-Path $ProjectDir 'RmtHost.uproject')).Path
 $Editor = (Resolve-Path -LiteralPath (Join-Path $EngineRoot 'Engine\Binaries\Win64\UnrealEditor.exe')).Path
 $LoadList = ($Loads -join ',') -replace '\s+', ''
@@ -26,7 +32,7 @@ if ($Hz -gt 30 -or ($Seconds + 2)*$Hz -gt 4095 -or $LoadList.Split(',').Count*$R
     throw 'Use up to 30 Hz, 4095 updates including two seconds of warmup, and 127 phases.'
 }
 foreach ($Scale in $LoadList.Split(',')) {
-    if ([int]$Scale -lt $ClientCount -or [int]$Scale -gt 4095) { throw "Use $ClientCount to 4095 actors per stage." }
+    if ([int]$Scale -lt 1 -or [int]$Scale -gt 4095) { throw "Use 1 to 4095 active actors per stage." }
 }
 if ($RouterPort -in $Port, ($Port + 10000)) { throw 'Router, primary and secondary ports must differ.' }
 $Drivers = @{
@@ -57,6 +63,10 @@ $Processors = Get-CimInstance -ClassName Win32_Processor
     Pairs = $Pairs
     Clients = $ClientCount
     ClientFPS = $true
+    Uncapped = $Uncapped.IsPresent
+    StagedClients = $StagedClients.IsPresent
+    ServerCpuMask = $ServerCpuMask
+    ClientCpuMask = $ClientCpuMask
     WorkerNativeHz = 1
     Seconds = $Seconds
     Loads = $LoadList
@@ -74,7 +84,7 @@ $Common = @(
     "-TsRepRouterPort=$RouterPort -RmtBenchmark -RmtClientCount=$ClientCount -RmtBenchSeed=$Seed -RmtSetupBatch=$SetupBatch"
     "-RmtBenchSeconds=$Seconds -RmtBenchLoads=$LoadList -RmtBenchHz=$Hz -RmtBenchRepeats=$Repeats"
     '-ini:Engine:[SystemSettings]:tsrep.IsTsRepThreadStatEnabled=0'
-    '-ini:Engine:[/Script/OnlineSubsystemUtils.IpNetDriver]:NetServerMaxTickRate=30'
+    if (!$Uncapped) { '-ini:Engine:[/Script/OnlineSubsystemUtils.IpNetDriver]:NetServerMaxTickRate=30' }
     '-ini:Engine:[/Script/OnlineSubsystemUtils.IpNetDriver]:MaxClientRate=2000000'
     '-ini:Engine:[/Script/OnlineSubsystemUtils.IpNetDriver]:MaxInternetClientRate=2000000'
     '-ini:Engine:[/Script/Engine.Player]:ConfiguredInternetSpeed=2000000'
@@ -83,8 +93,8 @@ $Common = @(
 
 function Start-RmtBenchPeer([string] $Name, [string] $Options) {
     $Log = Join-Path $RunDir "$Name.log"
-    $Arguments = '"{0}" {1} {2} -RmtMode={3} -NetDriverOverrides={4} -RmtBenchDir="{5}" -abslog="{6}"' -f
-        $Project, $Options, $Common, $Mode, $Drivers[$Mode], $RunDir, $Log
+    $Arguments = '{0} {1} -RmtMode={2} -NetDriverOverrides={3} -RmtBenchDir="{4}"' -f
+        $Options, $Common, $Mode, $Drivers[$Mode], $RunDir
     if ($Mode -eq 'WorkersTick') { $Arguments += ' -ini:Engine:[SystemSettings]:tsrep.MaxTsPendingTickRate=0' }
     if ($DisableFrequencyLimit -and $Mode -ne 'Native') {
         $Arguments += ' -ini:Engine:[SystemSettings]:tsrep.IsReplicationFrequencyLimitationEnabled=0'
@@ -92,8 +102,7 @@ function Start-RmtBenchPeer([string] $Name, [string] $Options) {
     if ($DisableCompression -and $Mode -ne 'Native') {
         $Arguments += ' -ini:Engine:[SystemSettings]:tsrep.PacketCompression=0'
     }
-    $Process = Start-Process -FilePath $Editor -ArgumentList $Arguments -WindowStyle Hidden -PassThru
-    return [pscustomobject]@{ Name = $Name; Process = $Process; Log = $Log }
+    Start-RmtHeadless $Name $Arguments $Log
 }
 
 # Sparse snapshots estimate competing load as a percentage of total machine CPU.
@@ -145,6 +154,7 @@ function Wait-RmtBenchSignal([string] $Name) {
         if ([IO.File]::Exists($FailFlag)) { throw "Benchmark failure in $RunDir" }
         foreach ($Peer in $Peers) {
             if ($Peer.Process.HasExited) { throw "Unexpected exit $($Peer.Process.ExitCode). See $($Peer.Log)" }
+            if ($Clock.Elapsed.TotalSeconds -lt $LastLaunch + 12) { Set-RmtPeerAffinity $Peer }
         }
         if ([IO.File]::Exists($Signal)) { return }
         if ($Clock.Elapsed.TotalSeconds - $Activity.Time -ge 10) { Save-RmtBackgroundActivity }
@@ -161,26 +171,31 @@ function Invoke-RmtBenchmark([string] $Mode, [int] $Pair) {
     $Peers = @()
     $Activity = @{ Time = 0.0; Previous = $null }
     $Clock = [Diagnostics.Stopwatch]::StartNew()
+    $LastLaunch = 0
     Save-RmtBackgroundActivity
     try {
         $Peers += Start-RmtBenchPeer 'server' "/Engine/Maps/Entry?game=/Script/RmtHost.RmtBenchGameMode?MaxPlayers=$ClientCount -server -port=$Port -multihome=127.0.0.1"
         Wait-RmtBenchSignal 'ready'
+        Set-RmtPeerAffinity $Peers[0]
         $ClientFlags = if ($ClientCount -gt 5) { ' -corelimit=4' } else { '' }
         foreach ($Index in 1..$ClientCount) {
             if ($ClientCount -gt 5 -and $Index -gt 1) { Start-Sleep -Milliseconds 350 }
             $Peers += Start-RmtBenchPeer "client$Index" "127.0.0.1:$Port -game -RmtClientIndex=$Index$ClientFlags"
+            if ($Index -gt 8) { Set-RmtPeerAffinity $Peers[$Index - 8] }
         }
+        $LastLaunch = $Clock.Elapsed.TotalSeconds
         Wait-RmtBenchSignal 'pass'
+        foreach ($Peer in $Peers) { Set-RmtPeerAffinity $Peer -VerifyOnly }
         Save-RmtBackgroundActivity
     } finally {
         try {
             [IO.File]::WriteAllText((Join-Path $RunDir 'stop.flag'), '')
         } finally {
-            $Deadline = $Clock.ElapsedMilliseconds + 60000
+            $Deadline = $Clock.ElapsedMilliseconds + 120000
             foreach ($Peer in ($Peers | Sort-Object { $_.Name -eq 'server' })) {
                 if ($Peer.Name -eq 'server') {
                     [IO.File]::WriteAllText((Join-Path $RunDir 'server-stop.flag'), '')
-                    $Deadline = $Clock.ElapsedMilliseconds + 15000
+                    $Deadline = $Clock.ElapsedMilliseconds + 90000
                 }
                 $Remaining = [math]::Max(0L, $Deadline - $Clock.ElapsedMilliseconds)
                 if (!$Peer.Process.WaitForExit([int]$Remaining)) {

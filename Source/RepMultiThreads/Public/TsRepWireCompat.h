@@ -148,9 +148,11 @@ namespace TsRepWireCompat
 	static constexpr uint64 TsRepFeature_RouterPortAdvertised = 1ull << 5;
 	// Optional live full-packet codec. A v3 peer without the bit keeps the original bunch stream.
 	static constexpr uint64 TsRepFeature_LZ4Bunches = 1ull << 6;
+	// LZ4 blocks with a reversible byte shuffle across repeated bunches.
+	static constexpr uint64 TsRepFeature_ShuffledBunches = 1ull << 7;
 	static constexpr uint64 TsRepAdvertisedFeatureBits =
 		TsRepRequiredFeatureBits | TsRepFeature_DetailedIncompatibleServerReason | TsRepFeature_OpaquePlayerIdentity |
-		TsRepFeature_ReliableRPCReceipt32 | TsRepFeature_LZ4Bunches;
+		TsRepFeature_ReliableRPCReceipt32 | TsRepFeature_LZ4Bunches | TsRepFeature_ShuffledBunches;
 	static constexpr uint64 TsRepRequiredFeatureBitsV3 =
 		TsRepRequiredFeatureBits | TsRepFeature_OpaquePlayerIdentity | TsRepFeature_ReliableRPCReceipt32;
 	// The first protocol revision whose 64-bit identity field is a server-assigned opaque id.

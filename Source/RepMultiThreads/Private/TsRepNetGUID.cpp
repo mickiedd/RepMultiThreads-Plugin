@@ -2,7 +2,6 @@
 
 #include "TsRep.h"
 #include "TsRepRouter.h"
-UE_DISABLE_OPTIMIZATION
 
 float GMaxNetGUIDNotAckedDeltaSeconds = 5.0f;
 FAutoConsoleVariableRef CVarMaxNetGUIDNotAckedDeltaSeconds(
@@ -277,18 +276,6 @@ bool FTsRepNetGUID::HandleReaderData(const uint16 InDSPort, const FNetworkGUID I
 	}
 	UObject* OuterObj = GetObjectFromNetGUID(InDSPort, InOuterNetGUID);
 	UNetDriver* NetDriver = Cast<UNetDriver>(FTsRep::Cache().NetDriver);
-	auto LambdaFindOrAdd = [&](const uint16 In_DSPort, const FNetworkGUID& In_NetGUID, UObject* In_Obj)
-	{
-		if (!NetGUIDObjLookup.Contains(In_DSPort))
-		{
-			NetGUIDObjLookup.Add(In_DSPort);
-		}
-		if (!NetGUIDObjLookup[In_DSPort].Contains(In_NetGUID))
-		{
-			NetGUIDObjLookup[In_DSPort].Add(In_NetGUID);
-		}
-		NetGUIDObjLookup[In_DSPort][In_NetGUID].Obj = In_Obj;
-	};
 	if (InDSPort > 0 && // Only other world's Actor need to Create here.
 		OutObjectPathName.Contains("/"))
 	{
@@ -317,7 +304,7 @@ bool FTsRepNetGUID::HandleReaderData(const uint16 InDSPort, const FNetworkGUID I
 				{
 					Cast<ITsRepExecObject>(NewActor)->MarkFromOtherWorld(true);
 				}
-				LambdaFindOrAdd(InDSPort, InNetGUID, NewActor);
+				CacheNetGUID(InDSPort, InNetGUID, NewActor);
 				bRet = true;
 			}
 		}
@@ -329,7 +316,7 @@ bool FTsRepNetGUID::HandleReaderData(const uint16 InDSPort, const FNetworkGUID I
 #endif
 		if (UObject* Obj = FindObjectFast<UObject>(OuterObj, *OutObjectName, EFindObjectFlags::None))
 		{
-			LambdaFindOrAdd(InDSPort, InNetGUID, Obj);
+			CacheNetGUID(InDSPort, InNetGUID, Obj);
 			bRet = true;
 		}
 	}
@@ -346,8 +333,8 @@ bool FTsRepNetGUID::HandleReaderData(const uint16 InDSPort, const FNetworkGUID I
 		// the active NetDriver's world so dependent level and actor NetGUIDs can resolve normally.
 		if (UPackage* WorldPackage = World->GetPackage())
 		{
-			LambdaFindOrAdd(InDSPort, InOuterNetGUID, WorldPackage);
-			LambdaFindOrAdd(InDSPort, InNetGUID, World);
+			CacheNetGUID(InDSPort, InOuterNetGUID, WorldPackage);
+			CacheNetGUID(InDSPort, InNetGUID, World);
 			bRet = true;
 		}
 	}
@@ -384,6 +371,13 @@ void FTsRepNetGUID::CacheNetGUID(const uint16 InFromDSPort, const FNetworkGUID I
 	// Clear any existing cache entries that point to the same object to avoid duplicate mappings
 	if (InObj != nullptr)
 	{
+		// The local driver refreshes this mapping for every property update.
+		// Only a change of identity can introduce a new duplicate.
+		if (const auto* Port = NetGUIDObjLookup.Find(InFromDSPort))
+		{
+			const auto* Cached = Port->Find(InNetGUID);
+			if (Cached && Cached->Obj.Get() == InObj) return;
+		}
 		for (auto& PortItr : NetGUIDObjLookup)
 		{
 			for (auto GuidItr = PortItr.Value.CreateIterator(); GuidItr; ++GuidItr)
@@ -691,5 +685,3 @@ bool FTsRepNetGUID::IsNetGUIDRecentlyNotAcked(const uint16 InDSPort, const FNetw
 	}
 	return true;
 }
-
-UE_ENABLE_OPTIMIZATION

@@ -5,12 +5,17 @@ param(
     [ValidateSet('All', 'Build', 'Automation', 'Network')] [string] $Stage = 'All',
     [ValidateRange(1024, 55535)] [int] $Port = 18771,
     [ValidateRange(1024, 65535)] [int] $RouterPort = 18772,
-    [ValidateRange(2, 20)] [int] $ClientCount = 5,
+    [ValidateRange(2, 60)] [int] $ClientCount = 5,
+    [switch] $Uncapped,
+    [switch] $StagedClients,
+    [long] $ServerCpuMask = 0,
+    [long] $ClientCpuMask = 0,
     [switch] $IPv6,
     [switch] $Shipping,
     [int] $TimeoutSeconds = 600
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\Headless.ps1"
 $ProjectDir = [IO.Path]::GetFullPath($ProjectDir)
 $Project = Join-Path $ProjectDir 'RmtHost.uproject'
 $Editor = Join-Path $EngineRoot 'Engine\Binaries\Win64\UnrealEditor.exe'
@@ -47,9 +52,7 @@ $Common = "-Multiprocess -nullrhi -nosound -unattended -nopause -nosplash -NoCra
 
 function Start-RmtProcess([string] $Name, [string] $Options) {
     $Log = Join-Path $Evidence "$Name.log"
-    $Arguments = '"' + $Project + '" ' + $Options + ' ' + $Common + ' -abslog="' + $Log + '"'
-    $Process = Start-Process -FilePath $Editor -ArgumentList $Arguments -WindowStyle Hidden -PassThru
-    return [pscustomobject]@{ Process=$Process; Log=$Log; Name=$Name }
+    Start-RmtHeadless $Name ($Options + ' ' + $Common) $Log
 }
 
 function Get-RmtLogText($Run) {
@@ -78,7 +81,7 @@ if ($Stage -in 'All','Network') {
     $BindAddress = '127.0.0.1'
     $Family = 'IPv4'
     $ConnectURL = "127.0.0.1:$Port"
-    $Flag = ' -FORCELOGFLUSH -RmtSmokeStopFile="' + $StopFile + '"'
+    $Flag = ' -RmtSmokeStopFile="' + $StopFile + '"'
     $Flag += " -RmtClientCount=$ClientCount -RmtTraceWorkers"
     if ($IPv6) {
         $BindAddress = '::1'
@@ -99,30 +102,56 @@ if ($Stage -in 'All','Network') {
         }
         throw "Timed out waiting for $Pattern in $($Peer.Log)"
     }
+    function Wait-RmtNetworkResults {
+        # One scan per peer per iteration. Rechecking all logs for each
+        # completed client otherwise reads the same large files N² times.
+        $StartupGrace = [DateTime]::UtcNow.AddSeconds(12)
+        while ([DateTime]::UtcNow -lt $Deadline) {
+            $Complete = $true
+            foreach ($Item in $Peers) {
+                if ([DateTime]::UtcNow -lt $StartupGrace) { Set-RmtPeerAffinity $Item }
+                $Text = Get-RmtLogText $Item
+                if ($Item.Process.HasExited -or $Text -match $Failure) {
+                    throw "Unexpected failure in $($Item.Name). See $($Item.Log)"
+                }
+                $Expected = if ($Item.Name -eq 'server') {
+                    "RMT_SMOKE_SERVER_PASS clients=$ClientCount rounds=6\b"
+                } else { 'RMT_SMOKE_CLIENT_PASS rounds=6\b' }
+                if ($Text -notmatch $Expected) { $Complete = $false }
+            }
+            if ($Complete) { return }
+            Start-Sleep -Milliseconds 500
+        }
+        throw "Timed out waiting for all clients and the dedicated server in $Evidence"
+    }
     try {
         $Server = Start-RmtProcess 'server' ("/Engine/Maps/Entry?MaxPlayers=$ClientCount -server -port=$Port -multihome=$BindAddress" + $Flag.Replace($StopFile, $ServerStopFile))
         $Peers += $Server
         Wait-RmtMarker $Server 'RMT_SMOKE_SERVER_READY workers=8'
         Wait-RmtMarker $Server "TsRep\.PrimaryListenReady listen_family=$Family"
+        Set-RmtPeerAffinity $Server
         # Leave CPU time for the dedicated server when many headless clients share the host.
-        $ClientFlags = if ($ClientCount -gt 5) { ' -corelimit=4 -ini:Engine:[SystemSettings]:t.MaxFPS=30' } else { '' }
+        $ClientFlags = if ($ClientCount -gt 5) { ' -corelimit=4' } else { '' }
+        if (!$Uncapped -and $ClientCount -gt 5) { $ClientFlags += ' -ini:Engine:[SystemSettings]:t.MaxFPS=30' }
         foreach ($Index in 1..$ClientCount) {
             if ($ClientCount -gt 5 -and $Index -gt 1) { Start-Sleep -Milliseconds 350 }
             $Peers += Start-RmtProcess "client$Index" ("$ConnectURL -game" + $Flag + $ClientFlags)
+            if ($Index -gt 8) { Set-RmtPeerAffinity $Peers[$Index - 8] }
         }
         $Clients = $Peers[1..$ClientCount]
-        foreach ($Client in $Clients) { Wait-RmtMarker $Client 'RMT_SMOKE_CLIENT_PASS rounds=6\b' }
-        Wait-RmtMarker $Server "RMT_SMOKE_SERVER_PASS clients=$ClientCount rounds=6\b"
+        Wait-RmtNetworkResults
+        foreach ($Peer in $Peers) { Set-RmtPeerAffinity $Peer -VerifyOnly }
     } finally {
         New-Item -ItemType File -Path $StopFile -Force | Out-Null
-        $ExitBy = [DateTime]::UtcNow.AddSeconds(60)
+        $ExitBy = [DateTime]::UtcNow.AddSeconds(120)
         foreach ($Peer in ($Peers | Sort-Object { $_.Name -eq 'server' })) {
             if ($Peer.Name -eq 'server') {
                 New-Item -ItemType File -Path $ServerStopFile -Force | Out-Null
-                $ExitBy = [DateTime]::UtcNow.AddSeconds(15)
+                $ExitBy = [DateTime]::UtcNow.AddSeconds(90)
             }
             $Remaining = [math]::Max(0, [int]($ExitBy - [DateTime]::UtcNow).TotalMilliseconds)
             if (!$Peer.Process.WaitForExit($Remaining)) {
+                Write-Warning "Shutdown timed out for $($Peer.Name)"
                 $Peer.Process.Kill()
                 $Peer.Process.WaitForExit()
             }
@@ -153,6 +182,22 @@ if ($Stage -in 'All','Network') {
         $Wire, $Receiver, $Slot, $Actors = $Matches[1], $Matches[2], [int]$Matches[3], [int]$Matches[4]
         if ($Actors -ne $ClientCount -or $Slot -gt $ClientCount -or $WireBySlot.ContainsKey($Slot) -or $WireBySlot.ContainsValue($Wire)) {
             throw "Invalid or duplicate owner=$Slot wire=$Wire in $($Client.Log)"
+        }
+        $Rounds = [regex]::Matches($ClientLog, "RMT_SMOKE_RECEIVED round=([1-6]) owner=$Slot actors=$ClientCount\b")
+        if ($Rounds.Count -ne 6) { throw "Expected six full snapshots in $($Client.Log)" }
+        foreach ($Round in 1..6) {
+            if ([int]$Rounds[$Round-1].Groups[1].Value -ne $Round) {
+                throw "Missing or out-of-order round $Round in $($Client.Log)"
+            }
+        }
+        # Each update after the initial snapshot includes one multicast, one pulse,
+        # and either an owner-only or a skip-owner RPC on every actor.
+        $RpcCount = [regex]::Matches($ClientLog, 'RMT_SMOKE_RPC kind=(multicast|owner|observer|pulse) slot=\d+ round=[2-6]\b').Count
+        if ($RpcCount -ne 5 * 3 * $ClientCount) { throw "Unexpected RPC count $RpcCount in $($Client.Log)" }
+        foreach ($Key in 'GlobalRound','PersonalRound') {
+            if ([regex]::Matches($ClientLog, "RMT_SMOKE_VARIABLE key=$Key slot=$Slot round=[2-6]\b").Count -ne 5) {
+                throw "Missing or duplicate $Key updates in $($Client.Log)"
+            }
         }
         $PropertyPlayer = Assert-RmtWorkerPath $ClientLog 'PropertyReceived' 'ERepFun_Main' $Receiver
         $RpcPlayer = Assert-RmtWorkerPath $ClientLog 'RpcReceived' 'ERepFun_Main' $Receiver

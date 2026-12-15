@@ -18,6 +18,8 @@ public:
 	virtual void InitLocalConnection(UNetDriver* InDriver, FSocket* InSocket, const FURL& InURL, EConnectionState InState, int32 InMaxPacket, int32 InPacketOverhead) override;
 	virtual void LowLevelSend(void* Data, int32 CountBits, FOutPacketTraits& Traits) override;
 	virtual void ReceivedRawPacket(void* Data, int32 Count) override;
+	virtual void ReceivedPacket(FBitReader& Reader, bool bIsReinjectedPacket = false, bool bDispatchPacket = true) override;
+	virtual void FlushNet(bool bIgnoreSimulation = false) override;
 	virtual void CleanUp() override;
 	/**
 	 * Records the first game-level cause that starts this connection's teardown. Callers explicitly
@@ -44,6 +46,7 @@ public:
 	// Monotonic process-local identity for this primary UNetConnection instance. Delayed cleanup
 	// carries both this token and the opaque player ID so an old connection cannot retire a successor.
 	uint64 TsRepPrimarySessionToken = 0;
+	bool bIdlePrimaryAck = false;
 	// Per-primary credential delivered only over this UNetConnection's remote endpoint. The public
 	// secondary socket must echo it in Msg_Port before it can touch endpoint-admission state.
 	FGuid TsRepEndpointBootstrapSecret;

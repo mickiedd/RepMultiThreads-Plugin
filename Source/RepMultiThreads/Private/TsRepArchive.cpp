@@ -1427,7 +1427,7 @@ int32 GetNumberTypeActualSize(FTsRepNumberData& OutNumberData)
 	const double ValueDouble = OutNumberData.DoubleValue;
 	int32 ActualValueSize = sizeof(double);
 
-	// --- Non-negative whole-number: pack into the minimum number of bits (Tn_UInt64). ---
+	// Choose by wire cost, including the size header on variable-width integers.
 	// Zero is intentionally treated as int8 so the common default-value case stays at a 1-byte payload.
 	if (ValueDouble == 0.0)
 	{
@@ -1438,7 +1438,7 @@ int32 GetNumberTypeActualSize(FTsRepNumberData& OutNumberData)
 	}
 
 	// Fast integer check: cast to uint64 and compare back without floating-point rounding.
-	if (ValueDouble > 0.0)
+	if (ValueDouble > 0.0 && ValueDouble < 18446744073709551616.0)
 	{
 		const uint64 ValueUInt64 = static_cast<uint64>(ValueDouble);
 		if (static_cast<double>(ValueUInt64) == ValueDouble)
@@ -1460,6 +1460,13 @@ int32 GetNumberTypeActualSize(FTsRepNumberData& OutNumberData)
 				return TotalDataSize;
 			}
 
+			// Above uint16, a variable value takes at least 17 bits plus
+			// a 16-bit size field. Reuse the existing signed tag when it fits.
+			if (ValueUInt64 <= static_cast<uint64>(MAX_uint32))
+			{
+				OutNumberData.Type = ValueUInt64 <= static_cast<uint64>(MAX_int32) ? Tn_Int32 : Tn_Uint32;
+				return sizeof(ETsRepNumberDataType) + sizeof(int32);
+			}
 			OutNumberData.Type = Tn_UInt64;
 			const int32 ActualBitSize = CountBits(ValueUInt64);
 			check(ActualBitSize > 0 && ActualBitSize <= static_cast<int32>(sizeof(uint64) * 8))

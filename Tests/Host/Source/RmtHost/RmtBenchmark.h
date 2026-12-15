@@ -1,10 +1,21 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Engine/GameEngine.h"
 #include "GameFramework/GameModeBase.h"
 #include "GameFramework/PlayerController.h"
 #include "TsActorBase.h"
 #include "RmtBenchmark.generated.h"
+
+// UE clamps the dedicated server's NetServerMaxTickRate to at least 1 FPS.
+// Allow an explicit uncapped run without changing the engine installation.
+UCLASS()
+class URmtBenchEngine : public UGameEngine
+{
+	GENERATED_BODY()
+public:
+	virtual float GetMaxTickRate(float DeltaTime, bool bAllowFrameRateSmoothing = true) const override;
+};
 
 // The same logical actor is sent via either one native actor channel or an RMT archive.
 // Status, score, energy, and stamp all change every update. Only stamp samples latency.

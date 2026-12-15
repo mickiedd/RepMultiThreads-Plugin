@@ -43,6 +43,102 @@ bool FTsRepPacketCompressionCodecTest::RunTest(const FString&)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTsRepPacketCompressionShuffleTest,
+	"RepMultiThreads.Wire.PacketCompression.ShuffledBunches",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FTsRepPacketCompressionShuffleTest::RunTest(const FString&)
+{
+	using namespace TsRepPacketCompression;
+	constexpr uint64 Features = TsRepWireCompat::TsRepAdvertisedFeatureBits;
+	constexpr uint64 StandardOnly = Features & ~TsRepWireCompat::TsRepFeature_ShuffledBunches;
+	constexpr uint64 WithoutLZ4 = Features & ~TsRepWireCompat::TsRepFeature_LZ4Bunches;
+	FTsRepWriter_BunchData Stream;
+	// A control record before the repeated structures also leaves a partial
+	// final row in the byte matrix. Raw IDs and body bytes cross byte wraps.
+	Stream.SerializeBunchHeader(EServerRawDataType::DataType_ServerRPCAcked, uint16(6));
+	Stream << uint16(17) << uint32(4);
+	for (uint16 Index = 0; Index < 6; ++Index)
+	{
+		Stream.SerializeBunchHeader(EServerRawDataType::DataType_ObjSpecify1B_Reliable,
+			uint16(19), uint16(252 + Index));
+		Stream << uint16(0) << uint8(13 + Index) << uint16(4) << uint32(0);
+		Stream << uint64(0x1020304050607080ull) << uint8(253 + Index) << uint8(3 - Index);
+	}
+	const SIZE_T Size = Stream.GetDataSize();
+	if (!TestEqual(TEXT("Repeated records are below the old cutoff"), Size, SIZE_T(153))) return false;
+	FBlock Encoded{}, Decoded{}, Plain{};
+	TestEqual(TEXT("The shuffle bit alone cannot authorize LZ4"), Encode(WithoutLZ4,
+		Stream.GetData(), Size, Encoded), SIZE_T(0));
+	const SIZE_T LegacyBytes = Encode(StandardOnly, Stream.GetData(), Size, Plain);
+	TestTrue(TEXT("Older receivers only get plain LZ4 or original data"),
+		!LegacyBytes || Plain.Data[0] == Marker);
+	const SIZE_T Bytes = Encode(Features, Stream.GetData(), Size, Encoded);
+	if (!TestTrue(TEXT("Negotiated compression saves space"), Bytes > ShuffledHeaderBytes &&
+		Bytes + MinSavings <= Size && Encoded.Data[0] == ShuffledMarker)) return false;
+	TestEqual(TEXT("Stride includes the reliable header"), Encoded.Data[3], uint8(24));
+	TestEqual(TEXT("Decoded size includes the leading control record"), Decode(Encoded.Data, Bytes, Decoded), Size);
+	TestTrue(TEXT("Raw IDs and all body bytes round trip"), FMemory::Memcmp(Stream.GetData(), Decoded.Data, Size) == 0);
+	for (SIZE_T End = 0; End < Bytes; ++End)
+	{
+		TestEqual(TEXT("Truncated shuffle input is rejected"), Decode(Encoded.Data, End, Decoded), SIZE_T(0));
+	}
+	for (const uint8 Invalid : {uint8(0), uint8(1), uint8(3), uint8(25), uint8(255)})
+	{
+		FBlock Corrupt = Encoded;
+		Corrupt.Data[3] = Invalid;
+		TestEqual(TEXT("Reject zero, tiny, inconsistent and oversized strides"),
+			Decode(Corrupt.Data, Bytes, Decoded), SIZE_T(0));
+	}
+	Encoded.Data[1] = 0xff;
+	Encoded.Data[2] = 0xff;
+	TestEqual(TEXT("Decoded size is bounded before inflation"), Decode(Encoded.Data, Bytes, Decoded), SIZE_T(0));
+
+	FTsRepWriter_BunchData Variable;
+	for (uint16 Index = 0; Index < 18; ++Index)
+	{
+		const uint16 DataBytes = uint16(37 + (Index % 3) * 2);
+		Variable.SerializeBunchHeader(EServerRawDataType::DataType_ObjSpecify2B_Reliable, DataBytes, uint16(1 + Index));
+		uint8 Body[41] = {1, 2, 3, 4, uint8(Index)};
+		Variable.CopyFrom(Body, DataBytes);
+	}
+	const SIZE_T VariableBytes = Encode(Features, Variable.GetData(), Variable.GetDataSize(), Encoded);
+	if (!TestTrue(TEXT("Mixed-width packet compressed"), VariableBytes > 23 && Encoded.Data[0] == ShuffledMarker &&
+		Encoded.Data[3] == VariableRows && Encoded.Data[4] == 18)) return false;
+	TestEqual(TEXT("Recovered mixed-width length"), Decode(Encoded.Data, VariableBytes, Decoded), Variable.GetDataSize());
+	TestTrue(TEXT("All mixed-width bytes including reliable IDs round trip"),
+		FMemory::Memcmp(Variable.GetData(), Decoded.Data, Variable.GetDataSize()) == 0);
+	for (SIZE_T End = 0; End <= 23; ++End)
+		TestEqual(TEXT("Truncated row table rejected"), Decode(Encoded.Data, End, Decoded), SIZE_T(0));
+	FBlock BadRows = Encoded;
+	BadRows.Data[4] = 255;
+	TestEqual(TEXT("Row count is bounded"), Decode(BadRows.Data, VariableBytes, Decoded), SIZE_T(0));
+	BadRows = Encoded;
+	BadRows.Data[5] = 0;
+	TestEqual(TEXT("Zero row width rejected"), Decode(BadRows.Data, VariableBytes, Decoded), SIZE_T(0));
+	BadRows = Encoded;
+	++BadRows.Data[5];
+	TestEqual(TEXT("Inconsistent matrix size rejected"), Decode(BadRows.Data, VariableBytes, Decoded), SIZE_T(0));
+	--BadRows.Data[6];
+	TestEqual(TEXT("Forged widths with matching total rejected"), Decode(BadRows.Data, VariableBytes, Decoded), SIZE_T(0));
+
+	// Exercise every byte-sized stride at the largest allowed decoded size.
+	FBlock Input{};
+	for (int32 Index = 0; Index < int32(MaxPayloadBytes); ++Index)
+		Input.Data[Index] = uint8(Index * 157 + Index / 17);
+	for (int32 Stride = 4; Stride <= MAX_uint8; ++Stride)
+	{
+		Transform<false>(Input.Data, Encoded.Data, int32(MaxPayloadBytes), Stride);
+		Transform<true>(Encoded.Data, Decoded.Data, int32(MaxPayloadBytes), Stride);
+		if (FMemory::Memcmp(Input.Data, Decoded.Data, MaxPayloadBytes) != 0)
+		{
+			AddError(FString::Printf(TEXT("Shuffle round trip failed at stride %d"), Stride));
+			return false;
+		}
+	}
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTsRepPacketCompressionProofTest,
 	"RepMultiThreads.Wire.PacketCompression.ProvenCapability",
 	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
@@ -135,6 +231,31 @@ bool FTsRepPacketCompressionReceiveTest::RunTest(const FString&)
 	TestTrue(TEXT("Reliable RPC queued once"), RPCs.Num() == 1 && RPCs[0]->PacketID == 21);
 	TestTrue(TEXT("Original uncompressed stream remains supported"), Receive(Session, Merged.GetData(), Merged.GetDataSize()));
 	TestEqual(TEXT("Retry in the old format remains deduplicated"), RPCs.Num(), 1);
+	FTsRepWriter_BunchData Repeated;
+	for (uint16 Id = 22; Id < 27; ++Id)
+	{
+		FTsRepWriter_ServerSideData Row(0, Guid);
+		Row << FString();
+		Row.CopyFrom(PropertyBytes, 48);
+		Repeated.SerializeBunchHeader(EServerRawDataType::DataType_ObjSpecify1B_Reliable,
+			static_cast<uint16>(Row.GetDataSize()), Id);
+		Repeated.CopyFrom(Row.GetData(), Row.GetDataSize());
+	}
+	const SIZE_T ShuffledSize = TsRepPacketCompression::Encode(TsRepWireCompat::TsRepAdvertisedFeatureBits,
+		Repeated.GetData(), Repeated.GetDataSize(), Encoded);
+	if (!TestTrue(TEXT("Repeated reliable property batch uses the shuffled format"),
+		ShuffledSize && Encoded.Data[0] == TsRepPacketCompression::ShuffledMarker)) return false;
+	const int32 PreviousObjects = Objects.Num();
+	const int32 PreviousReceipts = Receipts.Num();
+	const uint8 SavedStride = Encoded.Data[3];
+	Encoded.Data[3] = 0;
+	TestFalse(TEXT("A malformed stride is rejected even with a valid CRC"), Receive(Session, Encoded.Data, ShuffledSize));
+	TestTrue(TEXT("No malformed records escape staging"), Objects.Num() == PreviousObjects && Receipts.Num() == PreviousReceipts);
+	Encoded.Data[3] = SavedStride;
+	TestTrue(TEXT("Live receiver restores the independent block"), Receive(Session, Encoded.Data, ShuffledSize));
+	TestTrue(TEXT("All property IDs and data survive the shuffle"), Objects.Num() == PreviousObjects + 5 &&
+		Receipts.Num() == PreviousReceipts + 5 && Receipts.Last() == 26 && Objects.Last()->PacketID == 26 &&
+		Objects.Last()->DataSize == 48 && FMemory::Memcmp(Objects.Last()->Data, PropertyBytes, 48) == 0);
 	return true;
 }
 

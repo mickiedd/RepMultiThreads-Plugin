@@ -1,9 +1,34 @@
 #include "TsRep.h"
+#include "TsRepNetGUID.h"
 #include "Async/Async.h"
 #include "HAL/Event.h"
 #include "Misc/AutomationTest.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTsRepGuidRefreshTest,
+	"RepMultiThreads.ObjectLocationLifetime.RefreshAndMoveGuid",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FTsRepGuidRefreshTest::RunTest(const FString&)
+{
+	FTsRepNetGUID Cache;
+	UObject* Object = GetTransientPackage();
+	UObject* Replacement = UObject::StaticClass();
+	const FNetworkGUID Local = FNetworkGUID::CreateFromIndex(10, false);
+	const FNetworkGUID Remote = FNetworkGUID::CreateFromIndex(11, false);
+	Cache.CacheNetGUID(0, Local, Object);
+	Cache.SaveLocation(0, Local, FVector(12, 34, 56));
+	Cache.CacheNetGUID(0, Local, Object);
+	TestTrue(TEXT("Stable refresh preserves metadata"), Cache.GetLocation(0, Local) == FVector(12, 34, 56));
+	Cache.CacheNetGUID(7777, Remote, Object);
+	TestNull(TEXT("Previous mapping retired"), Cache.GetObjectFromNetGUID(0, Local));
+	TestTrue(TEXT("New mapping resolves"), Cache.GetObjectFromNetGUID(7777, Remote) == Object);
+	Cache.CacheNetGUID(7777, Remote, Replacement);
+	TestTrue(TEXT("Reused GUID resolves replacement"), Cache.GetObjectFromNetGUID(7777, Remote) == Replacement);
+	Cache.CacheNetGUID(7777, Remote, nullptr);
+	TestNull(TEXT("Null clears the mapping"), Cache.GetObjectFromNetGUID(7777, Remote));
+	return true;
+}
+
 namespace
 {
 	constexpr OBJECT_UNIQUE_TYPE TestActor = 0xF1000101u;

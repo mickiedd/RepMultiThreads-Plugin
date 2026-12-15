@@ -84,6 +84,18 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
 bool FTsRepNumberType_LargePositiveInt::RunTest(const FString&)
 {
+	for (double Value : {65536.0, 1000000.0, 2147483647.0})
+	{
+		FTsRepNumberData D = MakeInput(Value);
+		TestEqual(TEXT("Fixed width avoids the uint16 length field"), GetNumberTypeActualSize(D), ExpectedSize(4));
+		TestEqual(TEXT("Largest positive signed values"), D.Type, Tn_Int32);
+		TestEqual(TEXT("Preserves exact integer"), D.DoubleValue, Value);
+	}
+	{
+		FTsRepNumberData D = MakeInput(2147483648.0);
+		TestEqual(TEXT("Unsigned value uses four bytes"), GetNumberTypeActualSize(D), ExpectedSize(4));
+		TestEqual(TEXT("Unsigned value outside signed range"), D.Type, Tn_Uint32);
+	}
 	{
 		const double V = 4294967296.0; // 2^32
 		FTsRepNumberData D = MakeInput(V);

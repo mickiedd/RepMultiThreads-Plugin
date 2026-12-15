@@ -996,7 +996,9 @@ FServerSideUniversalData::FServerSideUniversalData(const ERouterTransferDataType
     AddedTimeSeconds = FPlatformTime::Seconds();
     if (InTransferType == RouterTransfer_ClientMessage && InData && InDataSize >= TsRepRouterProtocol::RouteBytes + sizeof(uint8))
     {
-        FTsRepReader Reader(InData, InDataSize);
+        // ReadRoute completes synchronously. The queued record takes its own
+        // payload copy below, so the temporary reader can borrow the bytes.
+        FTsRepReader Reader(InData, InDataSize, false);
         if (!TsRepRouterProtocol::ReadRoute(Reader,ClientPeerId)) ClientPeerId = {};
     }
 	if (InDataSize == 0)

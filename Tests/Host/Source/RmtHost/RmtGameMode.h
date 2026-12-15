@@ -192,9 +192,19 @@ public:
 	void ReceiveReport(ARmtController* Controller, uint64 WireSession, uint64 ReceivedStamp, uint64 VisibleSum);
 
 private:
+	void SpawnProbe(APlayerController* ProbeOwner);
+	void PublishBatch();
+
+	UPROPERTY()
+	TArray<TObjectPtr<APlayerController>> Controllers;
+
 	UPROPERTY()
 	TArray<TObjectPtr<ARmtProbe>> Probes;
 
 	TMap<uint64, uint64> WireByPlayer;
 	TSet<uint64> ReportedThisRound;
+	uint64 LastSetupPass = 0;
+	int32 NextPublishIndex = INDEX_NONE;
+	double NextPublishTime = 0.0;
+	bool bPublishingFinish = false;
 };

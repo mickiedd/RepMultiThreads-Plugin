@@ -11,11 +11,23 @@
 #include "GameFramework/SpectatorPawn.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformTime.h"
+#include "Misc/App.h"
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Parse.h"
 #include "Net/UnrealNetwork.h"
 #include "TsRep.h"
+
+static bool RmtUncapped()
+{
+	static const bool bEnabled = FParse::Param(FCommandLine::Get(), TEXT("RmtUncapped"));
+	return bEnabled;
+}
+
+float URmtBenchEngine::GetMaxTickRate(float DeltaTime, bool bAllowFrameRateSmoothing) const
+{
+	return RmtUncapped() ? 0.f : Super::GetMaxTickRate(DeltaTime, bAllowFrameRateSmoothing);
+}
 
 namespace RmtBench
 {
@@ -36,8 +48,15 @@ enum class EState { Joining, Setup, Warming, Measuring, Draining, Finished };
 EState State = EState::Joining;
 double Start = 0;
 int32 Step = 0, SetupSlot = 0, SetupBatch = 8;
+double NextSetupBatch = 0;
+double DrainStarted = 0;
+int32 TimedEchoes = 0;
 TArray<float> Properties, Events, RoundTrips;
 TBitArray<> SeenProperties, SeenEvents, SeenEchoes;
+
+// Every client needs one owned RPC target. Only the first Count probes ever
+// change during warmup and measurement, even when there are more clients.
+int32 ProbeCount() { return FMath::Max(Count, Clients); }
 
 void Save(const FString& Name, const FString& Text, bool bAppend = false)
 {
@@ -105,7 +124,7 @@ void Configure(UWorld* World, bool bServer)
 	FParse::Value(Cmd, TEXT("RmtBenchLoads="), Input, false);
 	TArray<FString> Tokens;
 	Input.ParseIntoArray(Tokens, TEXT(","));
-	if (Clients < 2 || Clients > 20 || (!bServer && (Index < 1 || Index > Clients)))
+	if (Clients < 2 || Clients > 60 || (!bServer && (Index < 1 || Index > Clients)))
 	{
 		Fail(TEXT("Invalid client count or index"));
 		return;
@@ -121,13 +140,14 @@ void Configure(UWorld* World, bool bServer)
 		for (const FString& Token : Tokens)
 		{
 			const int32 Load = FCString::Atoi(*Token);
-			if (Load < Clients || Load > 4095) { Fail(TEXT("Use one or more actors per client, up to 4095 total")); return; }
+			if (Load < 1 || Load > 4095) { Fail(TEXT("Use 1 to 4095 active actors")); return; }
 			Loads.Add(Load);
 		}
 	}
 	Warmup = Hz * 2;
 	Steps = Seconds * Hz;
-	GEngine->SetMaxFPS(bServer ? 30.f : 60.f);
+	const bool bUncapped = RmtUncapped();
+	GEngine->SetMaxFPS(bUncapped ? 0.f : (bServer ? 30.f : 60.f));
 	UNetDriver* Driver = World->GetNetDriver();
 	const FString Actual = GetPathNameSafe(Driver ? Driver->GetClass() : nullptr);
 	const TCHAR* Expected = bWorkers ? TEXT("/Script/RepMultiThreads.GameNetDriver") : TEXT("/Script/OnlineSubsystemUtils.IpNetDriver");
@@ -138,15 +158,22 @@ void Configure(UWorld* World, bool bServer)
 		Fail(FString::Printf(TEXT("Unexpected settings driver=%s stats=%d interval=%f"), *Actual, Stats, Interval));
 		return;
 	}
-	if (bServer && (Driver->GetNetServerMaxTickRate() != 30 ||
+	const float EffectiveRate = GEngine->GetMaxTickRate(0.f);
+	if (bUncapped && (GEngine->GetMaxFPS() != 0.f || EffectiveRate != 0.f ||
+		GEngine->bUseFixedFrameRate || FApp::UseFixedTimeStep() || FApp::IsBenchmarking()))
+	{
+		Fail(FString::Printf(TEXT("Unexpected frame cap maxfps=%.3f effective=%.3f or fixed time step"), GEngine->GetMaxFPS(), EffectiveRate));
+		return;
+	}
+	if (bServer && (Driver->GetNetServerMaxTickRate() != (bUncapped ? 0 : 30) ||
 		(bWorkers ? !FTsRep::IsValid() || FTsRep::Thread().Num() != 8 : FTsRep::IsValid())))
 	{
 		Fail(FString::Printf(TEXT("Unexpected server tick or worker count rate=%d workers=%d"), Driver->GetNetServerMaxTickRate(), FTsRep::Thread().Num()));
 		return;
 	}
-	UE_LOG(LogTemp, Display, TEXT("RMT_BENCH_CONFIG driver=%s mode=%s hz=%d steps=%d interval=%f stats=%d maxfps=%.1f workers=%d"),
-		*Actual, *Mode, Hz, Steps, Interval, Stats, GEngine->GetMaxFPS(), FTsRep::Thread().Num());
-	Deadline = FPlatformTime::Seconds() + 180;
+	UE_LOG(LogTemp, Display, TEXT("RMT_BENCH_CONFIG driver=%s mode=%s hz=%d steps=%d interval=%f stats=%d maxfps=%.1f workers=%d uncapped=%d effective=%.1f netrate=%d"),
+		*Actual, *Mode, Hz, Steps, Interval, Stats, GEngine->GetMaxFPS(), FTsRep::Thread().Num(), bUncapped, EffectiveRate, Driver->GetNetServerMaxTickRate());
+	Deadline = FPlatformTime::Seconds() + 600;
 	Csv = bServer ? TEXT("server.csv") : FString::Printf(TEXT("client%d.csv"), Index);
 	FString Head = TEXT("mode,phase,actors,hz,updates,events,");
 	Head += bServer ? TEXT("echoes,echo_p50_ms,echo_p95_ms,") + FRmtBenchMetrics::Header()
@@ -313,13 +340,13 @@ namespace RmtBench
 template<class T>
 bool AllFieldsReady(ARmtBenchController* PC, int32 Frame)
 {
-	TBitArray<> Found(false, Count);
+	TBitArray<> Found(false, ProbeCount());
 	int32 Num = 0;
 	AActor* OwnerActor = nullptr;
 	for (TActorIterator<T> It(PC->GetWorld()); It; ++It)
 	{
 		const int32 Slot = SlotOf(It->Stamp);
-		if (!Found.IsValidIndex(Slot) || Found[Slot] || !ValidFields(*It, Slot, Frame)) return false;
+		if (!Found.IsValidIndex(Slot) || Found[Slot] || !ValidFields(*It, Slot, Slot < Count ? Frame : 0)) return false;
 		if (It->GetOwner() == PC)
 		{
 			if (OwnerActor) { Fail(TEXT("Multiple owned probes")); return false; }
@@ -328,7 +355,7 @@ bool AllFieldsReady(ARmtBenchController* PC, int32 Frame)
 		Found[Slot] = true;
 		++Num;
 	}
-	if (Num != Count || !OwnerActor) return false;
+	if (Num != ProbeCount() || !OwnerActor) return false;
 	Owned = OwnerActor;
 	return true;
 }
@@ -345,23 +372,24 @@ void ServerSetup()
 	}
 	State = EState::Setup;
 	Count = Loads[Phase-1];
-	Deadline = FPlatformTime::Seconds() + 60;
+	Deadline = FPlatformTime::Seconds() + 180;
 	ResetSamples();
 	for (ARmtBenchController* PC : Peers)
 	{
 		PC->bReady = PC->bCompleted = false;
 		PC->Prepare(Phase, Count);
 	}
-	while (Actors.Num() > Count) Actors.Pop()->Destroy();
+	while (Actors.Num() > ProbeCount()) Actors.Pop()->Destroy();
 	SetupSlot = 0;
-	UE_LOG(LogTemp, Display, TEXT("RMT_BENCH_SETUP phase=%d load=%d batch=%d"), Phase, Count, SetupBatch);
+	NextSetupBatch = 0;
+	UE_LOG(LogTemp, Display, TEXT("RMT_BENCH_SETUP phase=%d load=%d batch=%d idle_echo_owners=%d"), Phase, Count, SetupBatch, ProbeCount() - Count);
 }
 
 // Stage construction deliberately precedes both warmup and timed replication.
 // Use a large batch to reproduce a burst of simultaneous channel creation.
 void CreateBatch(UWorld* World)
 {
-	const int32 Stop = FMath::Min(Count, SetupSlot + SetupBatch);
+	const int32 Stop = FMath::Min(ProbeCount(), SetupSlot + SetupBatch);
 	for (; SetupSlot < Stop; ++SetupSlot)
 	{
 		const int32 Slot = SetupSlot;
@@ -375,7 +403,13 @@ void CreateBatch(UWorld* World)
 		}
 		const uint64 Stamp = MakeStamp(0, Slot, Micros());
 		if (bWorkers) SetFields(CastChecked<ARmtWorkerLoad>(Actors[Slot]), Stamp);
-		else SetFields(CastChecked<ARmtNativeLoad>(Actors[Slot]), Stamp);
+		else
+		{
+			// Dormancy can close the channel used by client-to-server echoes.
+			// Idle owners stay awake at 1 Hz, the same as worker probes.
+			Actors[Slot]->SetNetUpdateFrequency(Slot < Count ? 30.f : 1.f);
+			SetFields(CastChecked<ARmtNativeLoad>(Actors[Slot]), Stamp);
+		}
 	}
 }
 
@@ -407,7 +441,17 @@ void ServerTick(UWorld* World)
 	const double Now = FPlatformTime::Seconds();
 	if (State == EState::Joining || State == EState::Setup)
 	{
-		if (State == EState::Setup && SetupSlot < Count) { CreateBatch(World); return; }
+		if (State == EState::Setup && SetupSlot < ProbeCount())
+		{
+			// Space channel creation by wall time on uncapped servers. Both
+			// drivers finish the same setup before the warm-up and timed window.
+			if (Now >= NextSetupBatch)
+			{
+				CreateBatch(World);
+				NextSetupBatch = Now + (Clients > 20 ? 0.16 : 0.0);
+			}
+			return;
+		}
 		for (ARmtBenchController* PC : Peers) if (!PC->bReady) return;
 		if (State == EState::Joining)
 		{
@@ -422,12 +466,14 @@ void ServerTick(UWorld* World)
 		State = EState::Warming;
 		Start = Now;
 		Step = 0;
-		Deadline = Now + double(Steps)/Hz + 40;
+		Deadline = Now + 3.0 * Steps / Hz + 120;
 	}
 	if (State == EState::Draining)
 	{
 		for (ARmtBenchController* PC : Peers) if (!PC->bCompleted) return;
 		if (RoundTrips.Num() != SeenEchoes.Num()) return;
+		UE_LOG(LogTemp, Display, TEXT("RMT_BENCH_DRAIN phase=%d timed_echoes=%d expected=%d drain_ms=%.3f"),
+			Phase, TimedEchoes, SeenEchoes.Num(), (Now - DrainStarted) * 1000.);
 		Save(Csv, Prefix() + Distribution(RoundTrips) + TEXT(",") + MetricsRow + TEXT("\n"), true);
 		UE_LOG(LogTemp, Display, TEXT("RMT_BENCH_STAGE_PASS phase=%d actors=%d echoes=%d"), Phase, Count, RoundTrips.Num());
 		ServerSetup();
@@ -448,6 +494,8 @@ void ServerTick(UWorld* World)
 		double BeginSeconds = 0, EndSeconds = 0;
 		MetricsRow = Metrics.Finish(BeginSeconds, EndSeconds);
 		if (MetricsRow.IsEmpty()) { Fail(TEXT("No server timing data")); return; }
+		DrainStarted = EndSeconds;
+		TimedEchoes = RoundTrips.Num();
 		State = EState::Draining;
 		for (ARmtBenchController* PC : Peers) PC->Drain(Phase, BeginSeconds, EndSeconds);
 		return;
@@ -486,8 +534,8 @@ void ARmtBenchController::Prepare_Implementation(int32 InPhase, int32 NumActors)
 	Count = NumActors;
 	State = EState::Setup;
 	ResetSamples();
-	FrameEnds.Reset((Steps / Hz + 8) * 60);
-	Deadline = FPlatformTime::Seconds() + double(Steps)/Hz + 75;
+	FrameEnds.Reset((Steps / Hz + 8) * (RmtUncapped() ? 256 : 60));
+	Deadline = FPlatformTime::Seconds() + 3.0 * Steps / Hz + 320;
 }
 
 void ARmtBenchController::Drain_Implementation(int32 InPhase, double BeginSeconds, double EndSeconds)

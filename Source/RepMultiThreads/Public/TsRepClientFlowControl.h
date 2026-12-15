@@ -317,9 +317,9 @@ namespace TsRepClientFlowControl
 
     struct FQueueLimits
     {
-        uint64_t PeerItems = 512;
+        uint64_t PeerItems = 1024;
         uint64_t PeerBytes = 512 * 1024;
-        uint64_t TotalItems = 16384;
+        uint64_t TotalItems = 65536;
         uint64_t TotalBytes = 64 * 1024 * 1024;
         double MaxAgeSeconds = 5.0;
     };

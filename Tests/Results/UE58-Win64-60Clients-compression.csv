@@ -1,0 +1,3 @@
+mode,pair,packets,compressed,before_bytes,after_bytes,saved_pct
+WorkersTick,1,232748,192055,150262570,33890754,77.445645
+WorkersTick,2,234629,193815,151275300,34074119,77.475425

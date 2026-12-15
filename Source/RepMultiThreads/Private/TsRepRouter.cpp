@@ -1895,6 +1895,8 @@ bool FTsRepRouterRunnable::QueueLocalClientPacket(const FTsRepEndpointKey& Endpo
     Packet.Reserve(static_cast<int32>(RouterEndpointEnvelopeBytes) + BytesReceived);
     Packet.Append(Header.GetBuffer(), static_cast<int32>(Header.GetDataSize()));
     Packet.Append(static_cast<const uint8*>(Data), BytesReceived);
+    // Start draining during large bursts, without signalling per datagram.
+    if (LocalClientPackets.Num() == 256 && MainWorker) MainWorker->WakeForNetwork();
     bWakeMainAfterReceive = true;
     return true;
 }

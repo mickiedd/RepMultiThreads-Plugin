@@ -2381,7 +2381,8 @@ void FTsRepRunnable::ReadMessageFromClient(
 		break;
 	case Msg_ObjSpecifyAck:
 		{
-			if (GIsSecurityCheckEnabled && !FServerBroadcastClientsData::Get().Contains(OutUniquePlayerId))
+			const auto* AckClient = FServerBroadcastClientsData::Get().ServerBroadcastClients.Find(OutUniquePlayerId);
+			if (GIsSecurityCheckEnabled && !AckClient)
 			{
 				bReceivedValidMessage = false;
 				FString Ip;
@@ -2401,6 +2402,11 @@ void FTsRepRunnable::ReadMessageFromClient(
 			{
 				if (FObjGUIDCacheData::Get().Contains(OutObjGUID))
 				{
+					// Main already knows the player's worker shard. Avoid forwarding
+					// each initial field ACK through the shared variables worker.
+					// The destination still checks the endpoint generation and token.
+					const ETsRepFunType AckTarget = AckClient
+						? GetTriggerTypeByUniqueId((*AckClient)->UniqueId) : ERepFun_Variables;
 					PushCommonPendingDataWith5Params(
 						CommonPendingDataType,
 						FObjGUIDCacheData::Get()[OutObjGUID],
@@ -2408,7 +2414,7 @@ void FTsRepRunnable::ReadMessageFromClient(
 						OutClientCode,
 						InstalledEndpointGeneration,
 						ActivePrimarySessionToken,
-						ERepFun_Variables);
+						AckTarget);
 					bAckSent = true;
 				}
 			}
@@ -2916,6 +2922,9 @@ void FTsRepRunnable::ServerTickReceivedMessage()
 		{
 			BytesReceived = ReceivedPacketData.Num();
 			--LocalBudget;
+			// A single receive wake may represent thousands of ACKs. Yield to
+			// the rest of Main's tasks but resume promptly after a full batch.
+			if (LocalBudget == 0) WakeForNetwork();
 			LocalRun = (LocalRun % 32) + 1;
 		}
 		else
@@ -3373,6 +3382,10 @@ extern int32 GZombieConnectionScanEnabled;
 extern float GZombieConnectionScanIntervalSeconds;
 extern TAtomic<bool> GForceZombieConnectionCensus;
 
+// Main owns both ends of the census. The other workers report asynchronously
+// and may straddle a normal join or disconnect during the gather window.
+static TSet<PLAYER_UNIQUE_TYPE> LiveAtCensusStart;
+
 void FTsRepRunnable::ServerScanZombieConnections()
 {
 	IS_TS_REP_THREAD()
@@ -3393,6 +3406,11 @@ void FTsRepRunnable::ServerScanZombieConnections()
 	// Scatter: ask every rep thread to report its own per-thread singleton contents. The target
 	// ETsRepFunType is stamped into the payload so the receiver knows which bucket it is reporting as.
 	const TArray<ETsRepFunType> ActiveThreads = FTsRep::Thread().GetActiveThreadTypes();
+	LiveAtCensusStart.Reset();
+	for (const PLAYER_UNIQUE_TYPE Id : FTsRep::Cache().NetConnectionsLocalPlayerIds.GetKeys())
+	{
+		LiveAtCensusStart.Add(Id);
+	}
 	FServerBroadcastClientsCensus::Get().BeginGather(ActiveThreads.Num());
 	for (const ETsRepFunType ThreadType : ActiveThreads)
 	{
@@ -3451,6 +3469,15 @@ void FTsRepRunnable::ServerReconcileZombieConnections(const bool bForceLog)
 
 			// REPLAY_CLIENT_UNIQUE_ID (0) is a pseudo-connection with no live NetConnection by design.
 			const bool bIsReplay = (PlayerId == REPLAY_CLIENT_UNIQUE_ID);
+
+			// Compare the same population at both ends. A stale entry for a
+			// disconnected player will still fail the next stable census.
+			if (!bIsReplay && LiveAtCensusStart.Contains(PlayerId) != LivePlayers.Contains(PlayerId))
+			{
+				UE_LOG(LogTsRepThread, Verbose,
+					TEXT("[ZombieConnectionCensus] Player[%llu] changed membership during gather."), PlayerId);
+				continue;
+			}
 
 			const bool bDivergent = !bIncomplete && P.PresentOnThreads.Num() != Census.ExpectedThreadCount;
 			const bool bOrphan = !bIsReplay && !LivePlayers.Contains(PlayerId);
@@ -6713,9 +6740,11 @@ void FTsRepRunnable::PushStatOpData(const FString& InPropertyName, const EStatOp
 	PendingStatOpDataList.Push(new FStatOpData { InPropertyName, InOp, InValue });
 }
 
-static TAutoConsoleVariable<int32> CVarSendQueuePeerItems(TEXT("tsrep.SendQueuePeerItems"), 512, TEXT("Maximum Main outgoing queue items per player; minimum 1."));
+// A single 300-actor snapshot for 60 peers can enqueue 18,000 small records
+// before packet coalescing. Leave room for in-flight recovery, retaining byte and age caps.
+static TAutoConsoleVariable<int32> CVarSendQueuePeerItems(TEXT("tsrep.SendQueuePeerItems"), 1024, TEXT("Maximum Main outgoing queue items per player; minimum 1."));
 static TAutoConsoleVariable<int32> CVarSendQueuePeerBytes(TEXT("tsrep.SendQueuePeerBytes"), 512 * 1024, TEXT("Maximum Main outgoing payload bytes per player; minimum 65535."));
-static TAutoConsoleVariable<int32> CVarSendQueueTotalItems(TEXT("tsrep.SendQueueTotalItems"), 16384, TEXT("Maximum Main outgoing queue items; minimum per-player cap."));
+static TAutoConsoleVariable<int32> CVarSendQueueTotalItems(TEXT("tsrep.SendQueueTotalItems"), 65536, TEXT("Maximum Main outgoing queue items; minimum per-player cap."));
 static TAutoConsoleVariable<int32> CVarSendQueueTotalBytes(TEXT("tsrep.SendQueueTotalBytes"), 64 * 1024 * 1024, TEXT("Maximum Main outgoing payload bytes; minimum per-player cap."));
 static TAutoConsoleVariable<float> CVarSendQueueMaxAge(TEXT("tsrep.SendQueueMaxAgeSeconds"), 5.0f, TEXT("Maximum outgoing/handshake item age; expired essential state retires that endpoint."));
 
@@ -8999,7 +9028,7 @@ void FTsRepRunnable::ServerTickStatData()
 static TAutoConsoleVariable<bool> CVarTsRepPacketCompression(
 	TEXT("tsrep.PacketCompression"), true,
 	TEXT("Compress live full packets when the client advertises LZ4 and the compressed frame saves at least 16 bytes."));
-static TAutoConsoleVariable<int32> CVarSendDrainItems(TEXT("tsrep.SendDrainItems"), 1024, TEXT("Maximum outgoing plus handshake items promoted per Main tick; minimum 1."));
+static TAutoConsoleVariable<int32> CVarSendDrainItems(TEXT("tsrep.SendDrainItems"), 4096, TEXT("Maximum outgoing plus handshake items promoted per Main tick; minimum 1."));
 static TAutoConsoleVariable<int32> CVarSendDrainBytes(TEXT("tsrep.SendDrainBytes"), 4 * 1024 * 1024, TEXT("Maximum payload bytes promoted per Main tick, plus at most one item; minimum 65535."));
 static TAutoConsoleVariable<int32> CVarRecoveryDrainWork(TEXT("tsrep.RecoveryDrainWork"), 256, TEXT("Maximum deferred-entry checks and retry cache lookups across all clients per sending tick; minimum 4."));
 static TAutoConsoleVariable<int32> CVarRecoveryPeerWork(TEXT("tsrep.RecoveryPeerWork"), 32, TEXT("Maximum retry cache lookups per player per send tick across raw and divided recovery. Minimum 1."));

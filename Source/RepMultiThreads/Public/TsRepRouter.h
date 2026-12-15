@@ -229,7 +229,8 @@ private:
     bool bWakeMainAfterReceive = false;
     int32 LocalRelayPackets = 0;
     double LocalRelaySeconds = 0.0;
-    static constexpr int32 MaxLocalClientPackets = 1024;
+    // Two default Lord receive passes, still bounded if Main stalls.
+    static constexpr int32 MaxLocalClientPackets = 8192;
     FCriticalSection LocalClientMutex;
     TDeque<TArray<uint8>> LocalClientPackets;
     bool IsLocalSlave(const FLordSideSlaveInfo& Slave) const;

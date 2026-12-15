@@ -1,7 +1,30 @@
 #include "GameNetDriver.h"
+#include "TsRepIdleAck.h"
 #include "Misc/AutomationTest.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTsRepIdleAckTest,
+	"RepMultiThreads.Driver.IdleAckCoalescing",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FTsRepIdleAckTest::RunTest(const FString&)
+{
+	using namespace TsRepIdleAck;
+	TestTrue(TEXT("Empty receive"), IsIdle(false, false, true, false, false));
+	TestTrue(TEXT("Repeated empty receive"), IsIdle(true, true, true, false, false));
+	TestFalse(TEXT("Pending bunch wins"), IsIdle(true, false, true, false, false));
+	TestFalse(TEXT("Incoming gameplay"), IsIdle(false, false, true, true, false));
+	TestFalse(TEXT("Incoming loss"), IsIdle(false, false, true, false, true));
+	TestFalse(TEXT("Rejected packet"), IsIdle(false, false, false, false, false));
+	TestFalse(TEXT("An explicit NAK ends idle coalescing"), IsIdle(true, true, false, false, false));
+	TestTrue(TEXT("Within interval"), CanWait(true, false, false, .01, .05));
+	TestFalse(TEXT("Queued data"), CanWait(true, true, false, .01, .05));
+	TestFalse(TEXT("Explicit flush"), CanWait(true, false, true, .01, .05));
+	TestFalse(TEXT("Expired"), CanWait(true, false, false, .05, .05));
+	TestFalse(TEXT("Disabled"), CanWait(true, false, false, 0, 0));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTsRepNativeCadenceTest,
 	"RepMultiThreads.Driver.NativeActorPassOncePerSecond",
 	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)

@@ -1,4 +1,5 @@
 #include "GameNetConnection.h"
+#include "TsRepIdleAck.h"
 #include "RmtBenchmarkCounters.h"
 #include "TsRepSocket.h"
 #include "TsRepClientWire.h"
@@ -626,6 +627,46 @@ void UGameNetConnection::ReceivedRawPacket(void* Data, const int32 Count)
 	}
 
 	Super::ReceivedRawPacket(Data, Count);
+}
+
+void UGameNetConnection::ReceivedPacket(FBitReader& Reader, bool bIsReinjectedPacket, bool bDispatchPacket)
+{
+	const bool bObserve = IsRunningDedicatedServer() && Driver && LocalPlayerId &&
+		GetConnectionState() == USOCK_Open && Driver->IsSendingImmediateAcks();
+	if (!bObserve)
+	{
+		bIdlePrimaryAck = false;
+		Super::ReceivedPacket(Reader, bIsReinjectedPacket, bDispatchPacket);
+		return;
+	}
+	// Observe decoded packets including reinjection. Raw packet counts also
+	// advance for explicit NAKs, which must never start an idle ACK delay.
+	const auto* Before = GetDriver();
+	const auto Acks = Before->OutTotalAcks;
+	const auto Bunches = Before->InTotalBunches;
+	const auto Lost = Before->InTotalPacketsLost;
+	const auto LostOut = Before->OutTotalPacketsLost;
+	const bool bPending = TimeSensitive;
+	Super::ReceivedPacket(Reader, bIsReinjectedPacket, bDispatchPacket);
+	bIdlePrimaryAck = GetDriver() == Before && TimeSensitive &&
+		TsRepIdleAck::IsIdle(bPending, bIdlePrimaryAck, Before->OutTotalAcks == Acks + 1u,
+			Before->InTotalBunches != Bunches, Before->InTotalPacketsLost != Lost || Before->OutTotalPacketsLost != LostOut);
+}
+
+void UGameNetConnection::FlushNet(bool bIgnoreSimulation)
+{
+	static TAutoConsoleVariable<float> IdleInterval(TEXT("tsrep.IdleAckInterval"), .05f,
+		TEXT("Minimum interval in seconds between empty primary ACK replies on an idle dedicated server. Zero disables."));
+	// Leave TimeSensitive set so the next connection tick retries. Any
+	// queued gameplay, loss, close or forced flush takes the normal path.
+	if (bIdlePrimaryAck && Driver && GetConnectionState() == USOCK_Open &&
+		TsRepIdleAck::CanWait(TimeSensitive, SendBuffer.GetNumBits() != 0, bIgnoreSimulation,
+			Driver->GetElapsedTime() - LastSendTime, FMath::Clamp(IdleInterval.GetValueOnAnyThread(), 0.f, .05f)))
+	{
+		return;
+	}
+	bIdlePrimaryAck = false;
+	Super::FlushNet(bIgnoreSimulation);
 }
 
 void UGameNetConnection::RecordDisconnectIntent(const FString& InReason, const TCHAR* InSource, const bool bInExpected)

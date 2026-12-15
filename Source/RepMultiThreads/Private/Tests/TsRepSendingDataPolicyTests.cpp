@@ -44,6 +44,43 @@ bool FTsRepPendingBatchTest::RunTest(const FString&)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTsRepSnapshotBurstTest,
+	"RepMultiThreads.SendingDataPolicy.SixtyPeerSnapshotBurst",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FTsRepSnapshotBurstTest::RunTest(const FString&)
+{
+	using namespace TsRepClientFlowControl;
+	TBoundedFairQueue<int32> Queue;
+	const FQueueLimits Limits;
+	constexpr int32 PeerCount = 60;
+	// One complete snapshot and a second one for recovery, before the
+	// consumer runs. Count individual records even when they were batched.
+	constexpr int32 Records = 300 * 2;
+	for (int32 Peer = 0; Peer < PeerCount; ++Peer)
+	{
+		const size_t Accepted = Queue.TryPushBatch(Peer + 1, Records, 1.0, Limits,
+			[](size_t) { return 64; },
+			[Peer](size_t Index) { return new int32(int32(Index) * PeerCount + Peer); });
+		if (!TestEqual(TEXT("Full snapshot and recovery admitted"), Accepted, size_t(Records))) return false;
+	}
+	decltype(Queue)::FDelivery Batch[128];
+	int32 Received = 0;
+	bool bOrdered = true;
+	while (const size_t Num = Queue.PopBatch(Batch, UE_ARRAY_COUNT(Batch), 4096))
+	{
+		for (size_t I = 0; I < Num; ++I)
+		{
+			bOrdered &= *Batch[I].Data == Received;
+			++Received;
+			delete Batch[I].Data;
+		}
+	}
+	TestTrue(TEXT("Peer rotation and FIFO survive batch boundaries"), bOrdered);
+	TestEqual(TEXT("Every record drained"), Received, PeerCount * Records);
+	return true;
+}
+
 extern int32 GCachedRawDataMaxSize;
 extern float GCachedRawDataCleanupIntervalSeconds;
 extern float GServerSideDataOverdueTimeSeconds;

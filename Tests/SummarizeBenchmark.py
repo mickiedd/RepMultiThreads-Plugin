@@ -17,7 +17,7 @@ SERVER = ("echo_p50_ms echo_p95_ms elapsed_s frames fps world_mean_ms world_p95_
           "process_mcycles_s game_thread_mcycles_s").split()
 NATIVE = ["native_passes", "native_hz"]
 COUNTS = "updates events stamp_offered observed rpcs echoes".split()
-MEASURES = CLIENT_LATENCY + SERVER + ["bytes", "packets", "kB_s", "packets_s"]
+MEASURES = CLIENT_LATENCY + SERVER + ["bytes", "packets", "kB_s", "packets_s", "process_mcycles_frame"]
 
 
 def require(condition, message):
@@ -86,6 +86,18 @@ def check_native(row, mode, seconds, where):
                 f"{where} native_hz={rate} outside {1 - tolerance:g} to {1 + tolerance:g} Hz")
 
 
+def check_uncapped(folder, mode, clients):
+    for index in range(clients + 1):
+        path = folder / (f"client{index}.log" if index else "server.log")
+        with path.open(encoding="utf-8-sig", errors="replace") as source:
+            line = next((line for line in source if "RMT_BENCH_CONFIG " in line), "")
+        settings = dict(re.findall(r"(\w+)=(\S+)", line))
+        expected = dict(mode=mode, uncapped="1", maxfps="0.0", effective="0.0")
+        if not index:
+            expected["netrate"] = "0"
+        require(expected.items() <= settings.items(), f"{path} missing uncapped runtime settings")
+
+
 def read_run(folder, pair, mode, loads, hz, seconds, client_count, require_native=False, require_client_fps=False):
     require(not (folder / "fail.flag").exists(), f"{folder} contains fail.flag")
     require((folder / "pass.flag").is_file(), f"{folder} missing pass.flag")
@@ -123,6 +135,7 @@ def read_run(folder, pair, mode, loads, hz, seconds, client_count, require_nativ
                    **{key: median(peer[key] for peer in peers) for key in CLIENT_LATENCY},
                    **{key: sender[key] for key in SERVER},
                    bytes=total, packets=packets, kB_s=total / (1000 * elapsed), packets_s=packets / elapsed,
+                   process_mcycles_frame=sender["process_mcycles_s"] * elapsed / sender["frames"],
                    clients=client_count, native_passes=sender.get("native_passes"), native_hz=sender.get("native_hz"),
                    client_frames=sum(peer["frames"] for peer in peers) if rates else None,
                    client_fps_mean=mean(rates) if rates else None, client_fps_min=min(rates) if rates else None)
@@ -157,6 +170,22 @@ def write_csv(path, rows):
         writer.writeheader()
         for row in rows:
             writer.writerow({k: round(v, 6) if isinstance(v, float) else v for k, v in row.items()})
+
+
+def attach_drain_counts(folder, phases):
+    path = folder / "server.log"
+    if not path.is_file():
+        return False
+    samples = re.findall(r"RMT_BENCH_DRAIN phase=(\d+) timed_echoes=(\d+) expected=(\d+) drain_ms=(\S+)",
+                         path.read_text(encoding="utf-8-sig", errors="replace"))
+    if not samples:
+        return False  # Earlier captures predate drain instrumentation.
+    require(len(samples) == len(phases), f"{path} incomplete drain measurements")
+    for row, (phase, timed, expected, ms) in zip(phases, samples):
+        require(int(phase) == row["phase"] and int(timed) <= int(expected) == row["echoes"]
+                and math.isfinite(float(ms)) and float(ms) >= 0, f"{path} invalid drain measurements")
+        row.update(timed_echoes=int(timed), drain_ms=float(ms))
+    return True
 
 
 def worker_diagnostics(folders, loads, config):
@@ -194,11 +223,13 @@ def worker_diagnostics(folders, loads, config):
 def report(config, rows, folders):
     clients = config["Clients"]
     deliveries = sum(row["rpcs"] for row in rows)
+    caps = ("Server and client game frame rates were uncapped. Runtime logs confirmed zero effective frame limits."
+            if config.get("Uncapped") else "Server and client frame caps were 30 and 60 FPS.")
     lines = [
         "# Unreal Engine 5.8 replication benchmark", "",
         f"One headless dedicated server and {clients} clients shared a Windows host over loopback. "
-        f"Each phase used a two-second warmup followed by {config['Seconds']} seconds at a target of "
-        f"{config['Hz']} updates/s per actor. Server and client frame caps were 30 and 60 FPS.", "",
+        f"Each phase targeted a two-second warmup followed by {config['Seconds']} seconds at "
+        f"{config['Hz']} updates/s per active actor. {caps}", "",
         f"Verified all {len(folders)} scheduled runs. Across the measured phases, all {clients} clients "
         f"received every expected reliable multicast, totaling {deliveries:,} deliveries and {deliveries:,} server echoes.", "",
         "[System and settings](system.json) · [Individual phases](runs.csv) · [Grouped metrics](summary.csv)", "",
@@ -221,26 +252,33 @@ def report(config, rows, folders):
                   "client windows across phases at each load. Client frames are summed. Server FPS is the "
                   "median across phases. The tests ran with `-nullrhi`, so FPS counts game ticks with rendering disabled."]
     lines += ["", "## Server timing and traffic", "",
-              "| Mode | Actors | FPS | Native Hz | World mean / p95 ms | Flush mean / p95 ms | CPU % | Game thread % | Process / game thread Mcycles/s | kB/s | Packets/s |",
-              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+              "| Mode | Actors | FPS | Native Hz | World mean / p95 ms | Flush mean / p95 ms | CPU % | Game thread % | Process / game thread Mcycles/s | Process Mcycles/frame | kB/s | Packets/s |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for row in rows:
         rate = f"{row['native_hz']:.3f}" if row["native_hz"] is not None else "—"
         lines.append(("| {mode} | {actors} | {fps:.2f} | {rate} | {world_mean_ms:.3f} / {world_p95_ms:.3f} | "
                       "{flush_mean_ms:.3f} / {flush_p95_ms:.3f} | {process_cpu_pct:.2f} | "
                       "{game_thread_cpu_pct:.2f} | {process_mcycles_s:.2f} / {game_thread_mcycles_s:.2f} | "
-                      "{kB_s:.2f} | {packets_s:.2f} |").format(rate=rate, **row))
+                      "{process_mcycles_frame:.3f} | {kB_s:.2f} | {packets_s:.2f} |").format(rate=rate, **row))
     lines += [
         "", "## Method and limits", "",
         "- Native uses Unreal's IP driver. Workers and WorkersTick use eight replication workers with pending tick intervals of 0.1 s and 0 s respectively. Each mode starts fresh processes. Even pairs reverse the order.",
         "- Native Hz measures Unreal's server actor replication passes per second. Where recorded, the audit expects one pass per frame in Native and one per second in worker modes. A dash marks older captures without these counters.",
-        "- Each step updates four fields on every actor and emits one reliable multicast per group of up to 20 actors. Stamps observed counts unique property callbacks across all clients divided by offered updates across all clients. Intermediate states can coalesce.",
+        "- Each step updates four fields on every active actor and emits one reliable multicast per group of up to 20 active actors. Stamps observed counts unique property callbacks across all clients divided by offered updates across all clients. Intermediate states can coalesce.",
         f"- Latency runs from the server's step timestamp to the game-thread callback or returning echo. It includes scheduling and processing. Only observed stamps contribute. Client p50 and p95 values are medians of the {clients} client percentiles. Echo percentiles cover all responses on the server.",
         "- Summary counts sum phases. Updates and events are offered per client. Observed stamps, RPCs and echoes span all clients. Server timing, CPU, packet, byte and rate columns are medians of phase measurements. Percentiles are per phase, with no pooling of samples across phases.",
-        "- World and flush timers can overlap. Server counters cover the measurement window. Callbacks may complete during the subsequent drain.",
+        "- The server emits at most one update step per frame. Slow frames can extend a phase. Rates use the actual elapsed time in runs.csv. World and flush timers can overlap. Callbacks may complete during the subsequent drain.",
         "- Windows kernel and user CPU time uses 100% per logical processor. Coarse accounting ticks can distort short bursts. QueryProcessCycleTime and QueryThreadCycleTime provide supplementary million cycles per second (Mcycles/s), which vary with CPU frequency.",
+        "- Process Mcycles/frame divides server process cycles by completed server ticks. With no cap, compare this alongside cycles per second because faster runs may execute many more ticks in the same interval.",
         "- Outbound server traffic combines primary payloads after packet handlers and secondary UDP sends to clients. It excludes IP/UDP headers, internal forwarding and client uplink. One kB is 1,000 bytes. Loopback results depend on local scheduling and competing activity.",
         "", "## Raw captures", "",
     ]
+    extra = sorted({row["actors"] for row in rows if row["actors"] < clients})
+    if extra:
+        counts = ", ".join(f"{n} active + {clients - n} idle" for n in extra)
+        lines.insert(2, f"Each client used one owned actor for reliable echoes. Smaller loads had {counts} "
+                     "actors in each mode. Idle actors stayed awake at 1 Hz with unchanged properties. "
+                     "The tables count active actors only.\n")
     if config.get("DisableFrequencyLimit", False):
         lines.insert(2, "**Diagnostic run.** The plugin property frequency limiter was disabled for this capture.\n")
     if config.get("DisableCompression", False):
@@ -257,25 +295,33 @@ def main(root):
     cfg = json.loads((root / "system.json").read_text(encoding="utf-8-sig"))
     modes, pairs, hz, seconds = cfg["Modes"], cfg["Pairs"], cfg["Hz"], cfg["Seconds"]
     clients = cfg["Clients"]
-    require(isinstance(clients, int) and 2 <= clients <= 20, "Clients must be an integer from 2 to 20")
+    require(isinstance(clients, int) and 2 <= clients <= 60, "Clients must be an integer from 2 to 60")
     require(pairs > 0 and seconds > 0 and hz > 0, "Invalid benchmark settings")
     require(modes and len(set(modes)) == len(modes) and set(modes) <= {"Native", "Workers", "WorkersTick"},
             "Invalid benchmark modes")
     loads = [int(value) for value in cfg["Loads"].split(",")] * cfg["Repeats"]
-    require(loads and min(loads) >= clients, "Each phase needs at least one actor per client")
-    runs, folders = [], []
+    require(loads and 1 <= min(loads) and max(loads) <= 4095, "Use 1 to 4095 active actors per phase")
+    runs, folders, drain_formats = [], [], set()
     for pair in range(1, pairs + 1):
         for mode in modes if pair % 2 else reversed(modes):
             folder = root / f"{mode}-{pair}"
             folders.append(folder)
             runs.extend(read_run(folder, pair, mode, loads, hz, seconds, clients,
                                  require_native=cfg.get("WorkerNativeHz") == 1,
-                                 require_client_fps=cfg.get("ClientFPS", False)))
+                                 require_client_fps=cfg.get("ClientFPS") or cfg.get("Uncapped")))
+            if cfg.get("Uncapped"):
+                check_uncapped(folder, mode, clients)
+            drain_formats.add(attach_drain_counts(folder, runs[-len(loads):]))
 
     # Publish only after all expected processes, phases and counts have passed validation.
+    require(len(drain_formats) == 1, "Missing drain measurements in some runs")
     summary = list(summarize(runs))
     cycles, packets = worker_diagnostics(folders, loads, cfg)
     details = report(cfg, summary, folders)
+    if True in drain_formats:
+        details += ("\nIn runs.csv, timed_echoes counts replies received inside the measurement window. "
+                    "drain_ms measures the additional wait for all replies and client completion reports. "
+                    "Server CPU and traffic rates exclude this final wait.\n")
     if cycles:
         write_csv(root / "worker-cycles.csv", cycles)
         details += ("\n[Worker CPU by phase](worker-cycles.csv) covers the send worker, four property workers "

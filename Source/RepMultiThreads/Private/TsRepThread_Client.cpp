@@ -2656,7 +2656,7 @@ void FTsRepRunnable::ClientDispatchReceivedData()
 					TEXT("[Exec_CorruptObjData] Corrupted obj-specific payload (filled %d bytes with 0xFF). PacketID[%d], ActorGUID[%llu], Remaining[%d]."),
 					InBuffer.Num(), PacketID, ActorGUID.ObjectId, static_cast<int32>(CorruptCmd->NumberValue));
 			}
-			FTsRep::Task().AddDelayTask([PacketID, InBuffer = MoveTemp(InBuffer), FromDSPort, ActorGUID, DebugInfo = MoveTemp(DebugInfo), RawDataType, ExpectedClientSessionGeneration, ExpectedWireSessionId, bPayloadIsReplay]()
+			FTsRep::Task().AddDelayTask([PacketID, InBuffer = MoveTemp(InBuffer), FromDSPort, ActorGUID, DebugInfo = MoveTemp(DebugInfo), RawDataType, ExpectedClientSessionGeneration, ExpectedWireSessionId, bPayloadIsReplay]() mutable
 			{
 				TRACE_CPUPROFILER_EVENT_SCOPE(AddDelayTask003);
 				FTsRepRunnable* MainRunnable = FTsRep::Thread()[ERepFun_Main];
@@ -2665,13 +2665,11 @@ void FTsRepRunnable::ClientDispatchReceivedData()
 				{
 					return;
 				}
-				// ResolvedObjName is filled by ClientExecReceivedObjSpecificData on the game thread
-				// (UObject resolution is not safe on the rep thread). Empty when the object could not
-				// be resolved (NetGUIDNotCached / NetDriverInvalid / beyond relevancy).
-				FString ResolvedObjName;
+				// This one-shot task owns its buffer and consumes no profiler name.
+				const int32 PayloadSize = InBuffer.Num();
 				FTsRep::Instance().ClientExecReceivedObjSpecificData(
-					RawDataType, PacketID, InBuffer, InBuffer.Num(), FromDSPort, ActorGUID, 0,
-					DebugInfo, ExpectedClientSessionGeneration, bPayloadIsReplay, &ResolvedObjName, ExpectedWireSessionId);
+					RawDataType, PacketID, MoveTemp(InBuffer), PayloadSize, FromDSPort, ActorGUID, 0,
+					DebugInfo, ExpectedClientSessionGeneration, bPayloadIsReplay, nullptr, ExpectedWireSessionId);
 			}
 #if !UE_BUILD_SHIPPING
 #if STATS

@@ -49,6 +49,12 @@ class BenchmarkFrameTests(unittest.TestCase):
                 peer.update(client or {})
             write(f"client{index}", peer)
 
+    def test_process_cycles_per_frame(self):
+        self.capture(server=dict(process_mcycles_s=900))
+        self.publish()
+        with (self.root / "runs.csv").open() as handle:
+            self.assertEqual(float(next(csv.DictReader(handle))["process_mcycles_frame"]), 30)
+
     def publish(self):
         (self.root / "system.json").write_text(json.dumps(self.config), encoding="utf-8-sig")
         with contextlib.redirect_stdout(io.StringIO()):
@@ -78,6 +84,44 @@ class BenchmarkFrameTests(unittest.TestCase):
         self.assertEqual(int(summary["client_frames"]), 6760)
         self.assertEqual(float(summary["fps"]), 30)
         self.assertIn("Mean client FPS", (self.root / "report.md").read_text(encoding="utf-8"))
+
+    def test_uncapped_sixty_clients_twenty_active_actors(self):
+        self.config["Uncapped"] = True
+        self.capture([80] * 60)
+        folder = self.root / "Native-1"
+        marker = "RMT_BENCH_CONFIG mode=Native maxfps=0.0 uncapped=1 effective=0.0 netrate=0\n"
+        for peer in ["server"] + [f"client{i}" for i in range(1, 61)]:
+            (folder / f"{peer}.log").write_text(marker, encoding="utf-8")
+        for peer, valid, invalid in [("server", "netrate=0", "netrate=1"),
+                                     ("client60", "effective=0.0", "effective=60.0")]:
+            log = folder / f"{peer}.log"
+            log.write_text(marker.replace(valid, invalid), encoding="utf-8")
+            self.rejected("missing uncapped runtime settings")
+            log.write_text(marker, encoding="utf-8")
+        self.capture([80] * 60, server={"echoes": 1199})
+        self.rejected("expected 1200 echoes")
+        self.capture([80] * 60)
+        self.publish()
+        row, = self.rows("summary.csv")
+        self.assertEqual(int(row["stamp_offered"]), 20 * 20 * 60)
+        self.assertEqual(int(row["echoes"]), 20 * 60)
+        self.assertEqual(float(row["client_fps_mean"]), 80)
+        details = (self.root / "report.md").read_text(encoding="utf-8")
+        self.assertIn("20 active + 40 idle", details)
+        self.assertIn("frame rates were uncapped", details)
+
+    def test_drain_requires_matching_echo_counts(self):
+        self.capture([60] * 5)
+        log = self.root / "Native-1" / "server.log"
+        marker = "RMT_BENCH_DRAIN phase=1 timed_echoes=96 expected=100 drain_ms=23.5\n"
+        for old, new in [("96", "101"), ("100", "99"), ("23.5", "nan")]:
+            log.write_text(marker.replace(old, new), encoding="utf-8")
+            self.rejected("invalid drain measurements")
+        log.write_text(marker, encoding="utf-8")
+        self.publish()
+        row, = self.rows("runs.csv")
+        self.assertEqual(int(row["timed_echoes"]), 96)
+        self.assertEqual(float(row["drain_ms"]), 23.5)
 
     def test_invalid_frame_measurements(self):
         for peer in ("client", "server"):

@@ -5519,6 +5519,15 @@ void FAsyncTaskManager::Tick()
 			DeferredTasks.Reset();
 			for (int32 TaskIndex = 0; TaskIndex < ReadyTasks.Num(); ++TaskIndex)
 			{
+				if (bBudgetSpent)
+				{
+					// Preserve FIFO and ownership in one copy. Frame gates and
+					// lateness stats are evaluated when we resume this suffix.
+					const int32 Remaining = ReadyTasks.Num() - TaskIndex;
+					DeferredTasks.Append(ReadyTasks.GetData() + TaskIndex, Remaining);
+					TasksBudgetDeferredThisTick += Remaining;
+					break;
+				}
 				FConditionTask* Task = ReadyTasks[TaskIndex];
 				ReadyTasks[TaskIndex] = nullptr;
 				if (!Task)
@@ -5546,15 +5555,6 @@ void FAsyncTaskManager::Tick()
 						INC_DWORD_STAT_BY(STAT_AsyncTaskManager_DelayFramesLate,
 							static_cast<int32>(FMath::Min<uint64>(ElapsedFrames - RequestedFrames, MAX_int32)));
 					}
-				}
-
-				// Once the budget is spent, carry the rest over without executing. Checked before
-				// starting a task so the budget governs whether we begin one, not whether we finish.
-				if (bBudgetSpent)
-				{
-					TasksBudgetDeferredThisTick++;
-					DeferredTasks.Add(Task);
-					continue;
 				}
 
 				TasksProcessedThisTick++;
