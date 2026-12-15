@@ -1,4 +1,5 @@
 #include "GameNetConnection.h"
+#include "RmtBenchmarkCounters.h"
 #include "TsRepSocket.h"
 #include "TsRepClientWire.h"
 #include "TsRepPlayerIdentity.h"
@@ -142,6 +143,12 @@ bool UGameNetConnection::SendValidPortToClient(
 	const bool bSent = FTsRep::Instance().SendTo(
 		GetSocket(), Writer.GetBuffer(), Writer.GetDataSize(), BytesSent,
 		*GetRemoteAddr()->Clone());
+#if UE_BUILD_DEVELOPMENT
+	if (FRmtBenchmarkCounters::bEnabled && bSent && BytesSent == Writer.GetDataSize())
+	{
+		FRmtBenchmarkCounters::RecordDatagram(BytesSent);
+	}
+#endif
 	UE_LOG(LogNet, Log, TEXT("%s Port[%u] endpoint challenge Sent[Byte:%d] to %llu."),
 		ANSI_TO_TCHAR(__FUNCTION__), InPort, BytesSent, LocalPlayerId);
 	return bSent && BytesSent == Writer.GetDataSize();
@@ -250,6 +257,9 @@ void UGameNetConnection::SendLocalPlayerIdToClient()
 		GetSocket(), Writer.GetBuffer(), Writer.GetDataSize(), BytesSent, *GetRemoteAddr()->Clone());
 	if (bSent && BytesSent == Writer.GetDataSize())
 	{
+#if UE_BUILD_DEVELOPMENT
+		if (FRmtBenchmarkCounters::bEnabled) FRmtBenchmarkCounters::RecordDatagram(BytesSent);
+#endif
 		LastLocalPlayerIdSendTimeSeconds = FPlatformTime::Seconds();
 		UE_LOG(LogNet, Verbose, TEXT("Sent LocalPlayerId bootstrap [%llu] (%d bytes) to [%s]."),
 			LocalPlayerId, BytesSent, *GetRemoteAddr()->ToString(true));
@@ -265,8 +275,15 @@ void UGameNetConnection::SendCriticalErrorToClient()
 {
 	FTsRepWriter Writer;
 	Writer.WriteBit(true);
-	int32 BytesSent;
-	FTsRep::Instance().SendTo(GetSocket(), Writer.GetBuffer(), Writer.GetDataSize(), BytesSent, *GetRemoteAddr()->Clone());
+	int32 BytesSent = 0;
+	[[maybe_unused]] const bool bSent = FTsRep::Instance().SendTo(
+		GetSocket(), Writer.GetBuffer(), Writer.GetDataSize(), BytesSent, *GetRemoteAddr()->Clone());
+#if UE_BUILD_DEVELOPMENT
+	if (FRmtBenchmarkCounters::bEnabled && bSent && BytesSent == Writer.GetDataSize())
+	{
+		FRmtBenchmarkCounters::RecordDatagram(BytesSent);
+	}
+#endif
 }
 
 void UGameNetConnection::InitLocalConnection(UNetDriver* InDriver, FSocket* InSocket, const FURL& InURL,

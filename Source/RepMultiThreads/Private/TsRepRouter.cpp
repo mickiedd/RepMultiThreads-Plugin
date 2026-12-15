@@ -1,4 +1,5 @@
 #include "TsRepRouter.h"
+#include "RmtBenchmarkCounters.h"
 #include "TsRepIPv6Diagnostics.h"
 #include "TsRepSocket.h"
 #include "TsRep.h"
@@ -2264,6 +2265,14 @@ SIZE_T FTsRepRouterRunnable::ProcessMessagesToClient(
 				TsRepRouterQueuePolicy::ClassifyDatagramSendOutcome(bSent, BytesSent, MessageSize);
             if (SendOutcome == TsRepRouterQueuePolicy::EDatagramSendOutcome::Complete)
             {
+#if UE_BUILD_DEVELOPMENT
+                // Count only this instance's successful public send. The router can
+                // also relay other servers' traffic on a shared host.
+                if (UNLIKELY(FRmtBenchmarkCounters::bEnabled) && PlayerUniqueId.DSInstance == InstanceId)
+                {
+                    FRmtBenchmarkCounters::RecordDatagram(BytesSent);
+                }
+#endif
                 BytesSentThisPass += MessageSize;
                 InOutGlobalBytesRemaining -= MessageSize;
                 BandwidthTracker->RecordSent(BytesSent);

@@ -1,6 +1,11 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
 #include "RepMultiThreads.h"
+#if UE_BUILD_DEVELOPMENT
+#include "RmtBenchmarkCounters.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+#endif
 #include "TsRepThread.h"
 #include "TsRep.h"
 #include "TsRepRouter.h"
@@ -35,6 +40,9 @@ void FRepMultiThreadsModule::StartupModule()
 // Register this ticker only on dedicated servers. WsServer is created lazily on first enable.
 	if (IsRunningDedicatedServer())
 	{
+#if UE_BUILD_DEVELOPMENT
+		FRmtBenchmarkCounters::bEnabled = FParse::Param(FCommandLine::Get(), TEXT("RmtBenchmark"));
+#endif
 		StatTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
 			FTickerDelegate::CreateRaw(this, &FRepMultiThreadsModule::OnStatsTick),
 			0.0f

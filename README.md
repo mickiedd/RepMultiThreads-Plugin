@@ -91,3 +91,34 @@ Each client owns one probe actor and observes every other probe. The initial sna
 The runner fails on missing or duplicate reports, inconsistent player identities, missing worker activity, timeouts, assertions, ensures, network process errors or abnormal exits. Per-process logs are in the generated project's `Saved/Verification` directory.
 
 The runtime test uses `UnrealEditor.exe -server` and `-game` with the null renderer. The Shipping check compiles and links the game target. It does not cook or launch a packaged game. Verification covers Win64 loopback. Other platforms and internet latency are untested. The socket implementation uses UE 5.8's private BSD socket headers for platform-specific bind options, so check those headers when upgrading Unreal.
+
+## Compare stock Unreal replication with the plugin
+
+See the [UE 5.8.4 Win64 comparison](Tests/Results/UE58-Win64.md) for the five-client results, the frequency limiter checks and the 300-actor failures.
+
+Build a fresh Win64 test host with the sources from this revision. The benchmark uses the same headless Development Editor binary and map for every run, with one dedicated server and five independent clients.
+
+```powershell
+.\Tests\Run.ps1 -Stage Build -EngineRoot D:\UE_5.8 -ProjectDir C:\Temp\RmtBench
+.\Tests\Benchmark.ps1 -ProjectDir C:\Temp\RmtBench -Modes WorkersTick,Native,Workers -Pairs 2 -Loads '20,100' -Hz 10 -Seconds 10
+$Results = Get-ChildItem C:\Temp\RmtBench\Saved\Benchmarks -Directory | Sort-Object Name -Descending | Select-Object -First 1
+python .\Tests\SummarizeBenchmark.py $Results.FullName
+```
+
+| Mode | Actor properties and reliable RPCs | Server scheduling |
+| --- | --- | --- |
+| Native | Stock `UIpNetDriver`, `DOREPLIFETIME` and Unreal RPCs, Iris off | 30 Hz server |
+| Workers | RepMultiThreads macros, eight workers | Default 100 ms pending interval |
+| WorkersTick | Same plugin and macros | `tsrep.MaxTsPendingTickRate=0` permits a pass each server tick |
+
+The scheduling override applies only to the selected benchmark processes. No changes to the project defaults are required. The native run asserts the actual driver and the absence of active replication workers. The plugin runs also check the worker count. The benchmark disables plugin profiling, caps clients at 60 FPS, and records actual server FPS, per-connection network speed, and background CPU activity.
+
+For a separate check of how the property frequency limiter affects intermediate updates, run the same benchmark with `-Modes Workers -DisableFrequencyLimit`. This leaves the pending interval at 100 ms and applies `tsrep.IsReplicationFrequencyLimitationEnabled=0` to the benchmark processes.
+
+For every load, the server prepares always-relevant actors in batches of eight per tick. Each client verifies its owned actor and the initial state of the whole set before a two-second warm-up. Every update changes three 32-bit integers and one 64-bit timestamp per actor. The server also multicasts one reliable message per group of up to 20 actors. Each client validates the payload and returns a reliable echo through its own actor. The server keeps sending at the requested rate independently of those replies. The clients check all final field values and the benchmark requires every reliable message and echo.
+
+For a separate stress test, use `-Loads '20,100,300'`. Add `-SetupBatch 4095` to create each increment in a single tick. At 300 actors we observed a worker endpoint retirement under sustained traffic, and reliable sequence gaps during burst setup. A failed run stays in its timestamped directory and the summarizer rejects it. Each run uses fresh processes, with reversed mode ordering on even passes.
+
+Read `report.md`, `runs.csv` and `summary.csv` together. Compare the fraction of distinct timestamp updates seen by clients before interpreting lower CPU or bandwidth as a performance gain. A client can receive the final state while intermediate changes coalesce. Server world time includes network flush time, so the two timings overlap. Rates cover the timed window. Latency includes delivery and callback scheduling, including any final drain. The shared Windows performance counter is suitable for this same-machine test only.
+
+Measurement code lives in [RmtBenchmark.cpp](Tests/Host/Source/RmtHost/RmtBenchmark.cpp) and [RmtBenchMetrics.cpp](Tests/Host/Source/RmtHost/RmtBenchMetrics.cpp). The plugin counts outgoing UDP payloads only when the Development server starts with `-RmtBenchmark`. The host also counts Unreal IP sends after packet handling. OS headers, internal routing and uplink bytes are excluded.
