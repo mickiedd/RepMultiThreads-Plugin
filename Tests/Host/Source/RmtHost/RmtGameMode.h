@@ -3,8 +3,22 @@
 #include "CoreMinimal.h"
 #include "GameFramework/GameModeBase.h"
 #include "TsActorBase.h"
+#include "TsGameInstanceBase.h"
 #include "TsPlayerControllerBase.h"
 #include "RmtGameMode.generated.h"
+
+// Separate from the actor archives. These two values travel through the Variables worker.
+UCLASS()
+class URmtGameInstance : public UTsGameInstanceBase
+{
+	GENERATED_BODY()
+
+public:
+	virtual bool ExecuteDelegate(const FString& Key, void* Value, ETsNetSerializationParamType Type, int32 DataSize) override;
+	int32 LocalSlot = 0;
+	int32 GlobalRound = 1;
+	int32 PersonalRound = 1;
+};
 
 UCLASS()
 class ARmtProbe : public ATsActorBase
@@ -15,6 +29,7 @@ public:
 	ARmtProbe(const FObjectInitializer& ObjectInitializer);
 	virtual void PostActorCreated() override;
 	void Advance();
+	void LogPending(int32 Round, bool bOwner) const;
 	void Confirm();
 	bool Received(int32 Round, bool bOwner) const;
 	bool CheckNotifications(int32 Round, bool bOwner) const;
@@ -22,6 +37,12 @@ public:
 
 	// Intentionally no Replicated specifiers or DOREPLIFETIME. Only the plugin
 	// can deliver these values and invoke their notification functions.
+	UPROPERTY()
+	int32 Slot = 0;
+
+	UPROPERTY()
+	int32 ServerOnly = 0;
+
 	UPROPERTY()
 	int32 Sequence = 0;
 
@@ -51,6 +72,12 @@ private:
 	}
 
 	UFUNCTION()
+	void OnRep_Slot() { Notify(SlotCount); }
+
+	UFUNCTION()
+	void OnRep_ServerOnly() { UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL COND_Never field received")); }
+
+	UFUNCTION()
 	void OnRep_Sequence() { Notify(SequenceCount); }
 
 	UFUNCTION()
@@ -74,9 +101,20 @@ private:
 	UFUNCTION(NetMulticast, Reliable)
 	void AnnounceRound(int32 Round, uint64 RoundStamp, const FString& RoundLabel);
 
+	UFUNCTION(Client, Reliable)
+	void OwnerRound(uint64 RoundStamp);
+
+	UFUNCTION(NetMulticast, Reliable)
+	void ObserverRound(uint64 RoundStamp);
+
+	UFUNCTION(NetMulticast, Unreliable)
+	void Pulse(uint64 RoundStamp);
+
 	UFUNCTION(NetMulticast, Reliable)
 	void Finish();
 
+	void RecordRpc(const TCHAR* Name, uint64 RoundStamp, int32& LastReceived);
+	int32 SlotCount = 0;
 	int32 SequenceCount = 0;
 	int32 StampCount = 0;
 	int32 EnabledCount = 0;
@@ -84,7 +122,11 @@ private:
 	int32 CodeCount = 0;
 	int32 OwnerCount = 0;
 	int32 ObserverCount = 0;
+	// Round one is a snapshot. The server starts RPCs once every client has every actor.
 	int32 AnnouncedRound = 1;
+	int32 OwnerRpcRound = 1;
+	int32 ObserverRpcRound = 1;
+	int32 PulseRound = 1;
 	bool bConfirmed = false;
 };
 
@@ -98,9 +140,10 @@ public:
 
 private:
 	UFUNCTION(Server, Reliable)
-	void ReportRound(uint64 WireSession, uint64 ReceivedStamp, uint64 VisibleValue);
+	void ReportRound(uint64 WireSession, uint64 ReceivedStamp, uint64 VisibleSum);
 
 	int32 NextRound = 1;
+	double NextDiagnostic = 0.0;
 };
 
 UCLASS()
@@ -113,11 +156,11 @@ public:
 	virtual void BeginPlay() override;
 	virtual void PostLogin(APlayerController* NewPlayer) override;
 	virtual void Tick(float DeltaSeconds) override;
-	void ReceiveReport(ARmtController* Controller, uint64 WireSession, uint64 ReceivedStamp, uint64 VisibleValue);
+	void ReceiveReport(ARmtController* Controller, uint64 WireSession, uint64 ReceivedStamp, uint64 VisibleSum);
 
 private:
 	UPROPERTY()
-	TObjectPtr<ARmtProbe> Probe;
+	TArray<TObjectPtr<ARmtProbe>> Probes;
 
 	TMap<uint64, uint64> WireByPlayer;
 	TSet<uint64> ReportedThisRound;

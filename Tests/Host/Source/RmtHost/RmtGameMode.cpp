@@ -1,6 +1,6 @@
 #include "RmtGameMode.h"
 
-#include "Async/Async.h"
+#include "HAL/PlatformTime.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/SpectatorPawn.h"
@@ -14,14 +14,29 @@
 
 namespace
 {
-constexpr int32 ClientCount = 2;
+int32 ClientCount()
+{
+	static const int32 Count = []
+	{
+		int32 Value = 5;
+		FParse::Value(FCommandLine::Get(), TEXT("RmtClientCount="), Value);
+		return Value;
+	}();
+	return Count;
+}
+
 constexpr int32 LastRound = 6;
 constexpr uint64 StampBase = 0x123456789ABCDEF0ull; // Above the exact integer range of double.
 
-FString LabelFor(int32 Round)
+uint64 StampFor(int32 Slot, int32 Round)
+{
+	return StampBase + uint64(Slot) * 100 + Round;
+}
+
+FString LabelFor(int32 Slot, int32 Round)
 {
 	// Exercise Unicode strings, non-empty to empty transitions, and reassigning after a reset.
-	return Round % 3 == 0 ? FString() : FString::Printf(TEXT("Round \u03a9 %d"), Round);
+	return Round % 3 == 0 ? FString() : FString::Printf(TEXT("Slot %d round \u03a9 %d"), Slot, Round);
 }
 
 const FString& StopFile()
@@ -33,6 +48,12 @@ const FString& StopFile()
 		return Result;
 	}();
 	return Path;
+}
+
+void RegisterVariables()
+{
+	FTsRep::AddNetTypeGlobal(TEXT("GlobalRound"), NS_Number, Reliable_All);
+	FTsRep::AddNetTypePrivate(TEXT("PersonalRound"), NS_Number, Reliable_All);
 }
 
 void CheckStopFile()
@@ -64,6 +85,31 @@ bool VerifyWorkers()
 }
 }
 
+bool URmtGameInstance::ExecuteDelegate(const FString& Key, void* Value, ETsNetSerializationParamType Type, int32 DataSize)
+{
+	check(IsInGameThread());
+	const bool bPersonal = Key == TEXT("PersonalRound");
+	if (!bPersonal && Key != TEXT("GlobalRound")) return Super::ExecuteDelegate(Key, Value, Type, DataSize);
+	if (Type != NS_Number || !Value || !LocalSlot)
+	{
+		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Invalid variable %s"), *Key);
+		return false;
+	}
+	const double Number = *static_cast<const double*>(Value);
+	const int32 Offset = bPersonal ? 100 * LocalSlot : 0;
+	int32& Current = bPersonal ? PersonalRound : GlobalRound;
+	// A reliable retransmission may repeat the current value until its receipt is acknowledged.
+	if (Number == Offset + Current) return true;
+	if (Number != Offset + Current + 1 || Current == LastRound)
+	{
+		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Variable %s slot=%d expected=%d received=%f"), *Key, LocalSlot, Offset + Current + 1, Number);
+		return false;
+	}
+	++Current;
+	UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_VARIABLE key=%s slot=%d round=%d"), *Key, LocalSlot, Current);
+	return true;
+}
+
 ARmtProbe::ARmtProbe(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
@@ -74,6 +120,8 @@ ARmtProbe::ARmtProbe(const FObjectInitializer& ObjectInitializer)
 void ARmtProbe::PostActorCreated()
 {
 	// Declare the schema before ATsActorBase registers this instance on either peer.
+	REGISTER_ASYNC_PUBLIC_PROPERTY(Slot);
+	REGISTER_ASYNC_NOTREPLICATE_PROPERTY(ServerOnly);
 	REGISTER_ASYNC_PUBLIC_PROPERTY(Sequence);
 	REGISTER_ASYNC_PUBLIC_PROPERTY_NO_COMPARE(Stamp);
 	REGISTER_ASYNC_PUBLIC_PROPERTY(bEnabled);
@@ -87,20 +135,25 @@ void ARmtProbe::PostActorCreated()
 void ARmtProbe::Advance()
 {
 	++Sequence;
-	Stamp = StampBase + Sequence;
+	Stamp = StampFor(Slot, Sequence);
+	ServerOnly = Slot * 100 + Sequence;
 	bEnabled = Sequence % 2 == 0; // First snapshot intentionally matches the constructor default.
-	Label = LabelFor(Sequence);
-	Code = uint16(60000 + Sequence);
-	OwnerValue = 100 + Sequence;
-	ObserverValue = 200 + Sequence;
+	Label = LabelFor(Slot, Sequence);
+	Code = uint16(60000 + ServerOnly);
+	OwnerValue = 10000 + ServerOnly;
+	ObserverValue = 20000 + ServerOnly;
 	if (Sequence > 1)
 	{
 		// Initial state arrives from the plugin's first snapshot. Later rounds
 		// require both automatic comparison and an explicit no-compare push.
 		PUSH_ASYNC_PROPERTY(this, Stamp);
+		PRIVATE_SET_VALUE(PersonalRound, Number, ServerOnly);
 		RPC_THREE_PARAMS(this, AnnounceRound, Sequence, Stamp, Label);
+		RPC_ONE_PARAMS(this, OwnerRound, Stamp);
+		RPC_ONE_PARAMS_SKIPOWNER(this, ObserverRound, Stamp);
+		RPC_ONE_PARAMS(this, Pulse, Stamp);
 	}
-	UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_PUBLISH round=%d stamp=%llu"), Sequence, Stamp);
+	UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_PUBLISH slot=%d round=%d stamp=%llu"), Slot, Sequence, Stamp);
 }
 
 void ARmtProbe::Confirm()
@@ -111,39 +164,75 @@ void ARmtProbe::Confirm()
 void ARmtProbe::Finish_Implementation()
 {
 	check(IsInGameThread());
+	if (bConfirmed) UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Duplicate Finish slot=%d"), Slot);
 	bConfirmed = true;
+}
+
+void ARmtProbe::RecordRpc(const TCHAR* Name, uint64 RoundStamp, int32& LastReceived)
+{
+	check(IsInGameThread());
+	if (RoundStamp != StampFor(Slot, LastReceived + 1) || LastReceived >= LastRound)
+	{
+		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL %s slot=%d expectedRound=%d stamp=%llu"), Name, Slot, LastReceived + 1, RoundStamp);
+		return;
+	}
+	++LastReceived;
+	UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_RPC kind=%s slot=%d round=%d"), Name, Slot, LastReceived);
 }
 
 void ARmtProbe::AnnounceRound_Implementation(int32 Round, uint64 RoundStamp, const FString& RoundLabel)
 {
-	check(IsInGameThread());
-	if (!HasAuthority())
+	if (HasAuthority()) return;
+	RecordRpc(TEXT("multicast"), RoundStamp, AnnouncedRound);
+	if (Round != AnnouncedRound || RoundLabel != LabelFor(Slot, Round))
 	{
-		if (Round != AnnouncedRound + 1 || RoundStamp != StampBase + Round || RoundLabel != LabelFor(Round))
-		{
-			UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Multicast expected=%d received=%d stamp=%llu label='%s'"),
-				AnnouncedRound + 1, Round, RoundStamp, *RoundLabel);
-		}
-		AnnouncedRound = Round;
-		UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_MULTICAST round=%d"), Round);
+		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Multicast slot=%d round=%d label='%s'"), Slot, Round, *RoundLabel);
 	}
+}
+
+void ARmtProbe::OwnerRound_Implementation(uint64 RoundStamp)
+{
+	RecordRpc(TEXT("owner"), RoundStamp, OwnerRpcRound);
+	if (!HasLocalNetOwner()) UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Owner RPC reached observer slot=%d"), Slot);
+}
+
+void ARmtProbe::ObserverRound_Implementation(uint64 RoundStamp)
+{
+	if (HasAuthority()) return;
+	RecordRpc(TEXT("observer"), RoundStamp, ObserverRpcRound);
+	if (HasLocalNetOwner()) UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Observer RPC reached owner slot=%d"), Slot);
+}
+
+void ARmtProbe::Pulse_Implementation(uint64 RoundStamp)
+{
+	// This test uses lossless loopback. Unreliable RPCs are not retried by the plugin.
+	if (!HasAuthority()) RecordRpc(TEXT("pulse"), RoundStamp, PulseRound);
 }
 
 bool ARmtProbe::Received(int32 Round, bool bOwner) const
 {
-	return !HasAuthority() && Sequence == Round && Stamp == StampBase + Round &&
-		bEnabled == (Round % 2 == 0) && Label == LabelFor(Round) && Code == 60000 + Round &&
-		OwnerValue == (bOwner ? 100 + Round : 0) && ObserverValue == (bOwner ? 0 : 200 + Round) &&
-		AnnouncedRound == Round;
+	const int32 Value = Slot * 100 + Round;
+	return !HasAuthority() && ServerOnly == 0 && Sequence == Round && Stamp == StampFor(Slot, Round) &&
+		bEnabled == (Round % 2 == 0) && Label == LabelFor(Slot, Round) && Code == 60000 + Value &&
+		OwnerValue == (bOwner ? 10000 + Value : 0) && ObserverValue == (bOwner ? 0 : 20000 + Value) &&
+		AnnouncedRound == Round && PulseRound == Round &&
+		OwnerRpcRound == (bOwner ? Round : 1) && ObserverRpcRound == (bOwner ? 1 : Round);
+}
+
+void ARmtProbe::LogPending(int32 Round, bool bOwner) const
+{
+	UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_PENDING expected=%d slot=%d owner=%d seq=%d stamp=%llu private=%d simulated=%d never=%d multicast=%d directed=%d observer=%d pulse=%d finish=%d"),
+		Round, Slot, bOwner, Sequence, Stamp, OwnerValue, ObserverValue, ServerOnly, AnnouncedRound,
+		OwnerRpcRound, ObserverRpcRound, PulseRound, bConfirmed);
 }
 
 bool ARmtProbe::CheckNotifications(int32 Round, bool bOwner) const
 {
-	if (SequenceCount != Round || StampCount != Round || EnabledCount != Round || LabelCount != Round ||
+	if (SlotCount != 1 || SequenceCount != Round || StampCount != Round || EnabledCount != Round || LabelCount != Round ||
 		CodeCount != Round || OwnerCount != (bOwner ? Round : 0) || ObserverCount != (bOwner ? 0 : Round))
 	{
-		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Notifications round=%d owner=%d sequence=%d stamp=%d enabled=%d label=%d code=%d private=%d simulated=%d"),
-			Round, bOwner, SequenceCount, StampCount, EnabledCount, LabelCount, CodeCount, OwnerCount, ObserverCount);
+		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Notifications slot=%d slotCount=%d round=%d owner=%d sequence=%d stamp=%d enabled=%d label=%d code=%d private=%d simulated=%d"),
+			Slot, SlotCount, Round, bOwner, SequenceCount, StampCount, EnabledCount, LabelCount, CodeCount, OwnerCount, ObserverCount);
 		return false;
 	}
 	return true;
@@ -166,43 +255,72 @@ void ARmtController::Tick(float DeltaSeconds)
 		return;
 	}
 
+	// Acknowledge only once all actors on this client have reached the same round.
+	// Actor channels, property packets and each RPC stream can arrive in any order.
+	const int32 Round = FMath::Min(NextRound, LastRound);
+	const bool bFinalCheck = NextRound > LastRound;
+	const double Now = FPlatformTime::Seconds();
+	const bool bLogPending = Now >= NextDiagnostic;
+	if (bLogPending) NextDiagnostic = Now + 5.0;
+
+	ARmtProbe* Owned = nullptr;
+	TSet<int32> Slots;
+	uint64 VisibleSum = 0;
 	for (TActorIterator<ARmtProbe> It(GetWorld()); It; ++It)
 	{
 		const bool bOwner = It->GetOwner() == this;
-		if (NextRound > LastRound)
+		if (!It->Slot || !It->Received(Round, bOwner) || (bFinalCheck && !It->IsConfirmed()))
 		{
-			// Recheck after the server received both final reports to catch late duplicate deliveries.
-			if (!It->IsConfirmed()) return;
-			if (It->Received(LastRound, bOwner) && It->CheckNotifications(LastRound, bOwner))
-			{
-				UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_CLIENT_PASS rounds=%d wire=%llu worker=%u owner=%d"),
-					LastRound, Wire, WorkerId, bOwner);
-			}
-			else
-			{
-				UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Final state changed after acknowledgement"));
-			}
-			++NextRound;
+			if (bLogPending) It->LogPending(Round, bOwner);
 			return;
 		}
-		if (!It->Received(NextRound, bOwner)) continue;
-		if (!It->CheckNotifications(NextRound, bOwner)) return;
-		const uint64 Observed = It->Stamp;
-		const uint64 Visible = bOwner ? It->OwnerValue : It->ObserverValue;
-		UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_RECEIVED round=%d stamp=%llu wire=%llu enabled=%d label='%s' code=%u owner=%d visible=%llu"),
-			NextRound, Observed, Wire, It->bEnabled, *It->Label, uint32(It->Code), bOwner, Visible);
-		RPC_THREE_PARAMS(this, ReportRound, Wire, Observed, Visible);
-		++NextRound;
-		break;
+		if (It->Slot < 1 || It->Slot > ClientCount() || Slots.Contains(It->Slot) || (bOwner && Owned))
+		{
+			UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Duplicate or invalid actor slot=%d owner=%d"), It->Slot, bOwner);
+			return;
+		}
+		if (!It->CheckNotifications(Round, bOwner)) return;
+		Slots.Add(It->Slot);
+		if (bOwner) Owned = *It;
+		VisibleSum += uint64(It->Slot) * (bOwner ? It->OwnerValue : It->ObserverValue);
 	}
+	if (Slots.Num() != ClientCount() || !Owned)
+	{
+		if (bLogPending) UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_PENDING slots=%d expected=%d owner=%d"), Slots.Num(), ClientCount(), Owned != nullptr);
+		return;
+	}
+
+	URmtGameInstance* State = CastChecked<URmtGameInstance>(GetGameInstance());
+	if (Round == 1 && !State->LocalSlot)
+	{
+		State->LocalSlot = Owned->Slot;
+		RegisterVariables();
+	}
+	if (State->LocalSlot != Owned->Slot || State->GlobalRound != Round || State->PersonalRound != Round)
+	{
+		if (bLogPending) UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_PENDING slot=%d expected=%d global=%d private=%d"),
+			State->LocalSlot, Round, State->GlobalRound, State->PersonalRound);
+		return;
+	}
+	if (bFinalCheck)
+	{
+		UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_CLIENT_PASS rounds=%d wire=%llu worker=%u owner=%d actors=%d"),
+			LastRound, Wire, WorkerId, Owned->Slot, Slots.Num());
+	}
+	else
+	{
+		UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_RECEIVED round=%d owner=%d actors=%d sum=%llu"), Round, Owned->Slot, Slots.Num(), VisibleSum);
+		RPC_THREE_PARAMS(this, ReportRound, Wire, Owned->Stamp, VisibleSum);
+	}
+	++NextRound;
 }
 
-void ARmtController::ReportRound_Implementation(uint64 WireSession, uint64 ReceivedStamp, uint64 VisibleValue)
+void ARmtController::ReportRound_Implementation(uint64 WireSession, uint64 ReceivedStamp, uint64 VisibleSum)
 {
 	check(IsInGameThread());
 	if (ARmtGameMode* Mode = GetWorld()->GetAuthGameMode<ARmtGameMode>())
 	{
-		Mode->ReceiveReport(this, WireSession, ReceivedStamp, VisibleValue);
+		Mode->ReceiveReport(this, WireSession, ReceivedStamp, VisibleSum);
 	}
 }
 
@@ -225,21 +343,29 @@ void ARmtGameMode::BeginPlay()
 		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Replication driver or workers unavailable"));
 		return;
 	}
+	RegisterVariables();
 	UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_SERVER_READY workers=%d"), FTsRep::Thread().Num());
 }
 
 void ARmtGameMode::PostLogin(APlayerController* NewPlayer)
 {
 	Super::PostLogin(NewPlayer);
-	if (StopFile().IsEmpty() || !IsRunningDedicatedServer() || Probe) return;
+	if (StopFile().IsEmpty() || !IsRunningDedicatedServer()) return;
+	if (Probes.Num() >= ClientCount())
+	{
+		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Unexpected extra connection"));
+		return;
+	}
 	FActorSpawnParameters Params;
 	Params.Owner = NewPlayer;
-	Probe = GetWorld()->SpawnActor<ARmtProbe>(Params);
+	ARmtProbe* Probe = GetWorld()->SpawnActor<ARmtProbe>(Params);
 	if (!Probe)
 	{
 		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Could not spawn probe"));
 		return;
 	}
+	Probes.Add(Probe);
+	Probe->Slot = Probes.Num();
 	Probe->Advance();
 }
 
@@ -249,31 +375,41 @@ void ARmtGameMode::Tick(float DeltaSeconds)
 	if (!StopFile().IsEmpty()) CheckStopFile();
 }
 
-void ARmtGameMode::ReceiveReport(ARmtController* Controller, uint64 WireSession, uint64 ReceivedStamp, uint64 VisibleValue)
+void ARmtGameMode::ReceiveReport(ARmtController* Controller, uint64 WireSession, uint64 ReceivedStamp, uint64 VisibleSum)
 {
 	const UGameNetConnection* Connection = Cast<UGameNetConnection>(Controller->GetNetConnection());
 	const uint64 Player = Connection ? Connection->LocalPlayerId : 0;
+	ARmtProbe* Owned = nullptr;
+	uint64 ExpectedSum = 0;
+	for (ARmtProbe* Probe : Probes)
+	{
+		const bool bOwner = Probe->GetOwner() == Controller;
+		if (bOwner) Owned = Probe;
+		ExpectedSum += uint64(Probe->Slot) * (bOwner ? Probe->OwnerValue : Probe->ObserverValue);
+	}
 	FTsRepEndpointLifecycleState Route;
-	if (!Probe || !Player || !WireSession || ReceivedStamp != Probe->Stamp ||
-		VisibleValue != uint64(Probe->GetOwner() == Controller ? Probe->OwnerValue : Probe->ObserverValue) ||
+	if (Probes.Num() != ClientCount() || !Owned || !Player || !WireSession || ReceivedStamp != Owned->Stamp ||
+		VisibleSum != ExpectedSum ||
 		!FTsRep::Cache().GetEndpointLifecycleState(Player, Route) || !Route.bRouteActive ||
 		Route.PrimarySessionToken != Connection->TsRepPrimarySessionToken || Route.WireSessionId != WireSession ||
-		ReportedThisRound.Contains(Player) || (Probe->Sequence > 1 && WireByPlayer.FindRef(Player) != WireSession))
+		ReportedThisRound.Contains(Player) || (Owned->Sequence > 1 && WireByPlayer.FindRef(Player) != WireSession))
 	{
-		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Invalid report player=%llu wire=%llu stamp=%llu"), Player, WireSession, ReceivedStamp);
+		UE_LOG(LogTemp, Error, TEXT("RMT_SMOKE_FAIL Invalid report player=%llu wire=%llu stamp=%llu sum=%llu expected=%llu"),
+			Player, WireSession, ReceivedStamp, VisibleSum, ExpectedSum);
 		return;
 	}
 	WireByPlayer.Add(Player, WireSession);
 	ReportedThisRound.Add(Player);
-	UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_REPORT player=%llu wire=%llu round=%d"), Player, WireSession, Probe->Sequence);
-	if (ReportedThisRound.Num() != ClientCount) return;
+	UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_REPORT player=%llu wire=%llu round=%d owner=%d"), Player, WireSession, Owned->Sequence, Owned->Slot);
+	if (ReportedThisRound.Num() != ClientCount()) return;
 
-	if (Probe->Sequence == LastRound)
+	if (Owned->Sequence == LastRound)
 	{
-		Probe->Confirm();
-		UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_SERVER_PASS clients=%d rounds=%d"), ClientCount, LastRound);
+		for (ARmtProbe* Probe : Probes) Probe->Confirm();
+		UE_LOG(LogTemp, Display, TEXT("RMT_SMOKE_SERVER_PASS clients=%d rounds=%d"), ClientCount(), LastRound);
 		return;
 	}
 	ReportedThisRound.Reset();
-	Probe->Advance();
+	FTsRep::Thread()[ERepFun_Variables]->PushNumber(TEXT("GlobalRound"), Owned->Sequence + 1);
+	for (ARmtProbe* Probe : Probes) Probe->Advance();
 }

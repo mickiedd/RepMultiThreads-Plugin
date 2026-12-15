@@ -1860,6 +1860,21 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 				Payload->bReliableTransportDuplicateChecked = bFirstDelivery;
 				return !bFirstDelivery;
 			});
+#if UE_BUILD_DEVELOPMENT
+			// Observe only fully validated, non-replay payloads that survived deduplication.
+			if (ShouldTraceWorkerPath(EWorkerTracePath::PropertyReceived) && !StagedReceivedObjDataList.IsEmpty())
+			{
+				TraceWorkerPath(EWorkerTracePath::PropertyReceived, ClientPlayerId.Load());
+			}
+			if (ShouldTraceWorkerPath(EWorkerTracePath::RpcReceived) &&
+				StagedReceivedRawDataList.ContainsByPredicate([](const TSharedPtr<FClientSideRawData>& Payload)
+				{
+					return Payload.IsValid() && FServerRawDataTypeHelper_IsRPC(Payload->RawDataType);
+				}))
+			{
+				TraceWorkerPath(EWorkerTracePath::RpcReceived, ClientPlayerId.Load());
+			}
+#endif
 		}
 		OutReceivedObjDataList.Append(MoveTemp(StagedReceivedObjDataList));
 		OutReceivedRawDataList.Append(MoveTemp(StagedReceivedRawDataList));

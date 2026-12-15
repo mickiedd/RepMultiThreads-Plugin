@@ -29,6 +29,11 @@ extern void RouteRelevancyToBatch(
 	bool bForceNewlyAdded);
 extern bool ShouldQueueObjectPropertyResend(TMap<FUInt96, double>& LastPushTimes, const FUInt96& Key,
 	double CurrentTimeSeconds, double CacheThresholdSeconds, bool bBypassResendCache);
+extern ETsRepFunType GetTriggerTypeByUniqueId(int32 InUniqueId);
+extern void QueueFailedPropertyRetry(
+	TArray<TPair<ETsRepFunType, FServerResendObjectPropertiesData>>& Retries,
+	TMap<FUInt96, double>& RecentSends,
+	ETsRepFunType PlayerTier, FServerResendObjectPropertiesData Failed);
 
 namespace
 {
@@ -188,6 +193,40 @@ bool FTsRepRelevancyBatch_CrossThreadVisibility::RunTest(const FString&)
 		DrainedOrdinary.Num() + DrainedForced.Num(), TotalWritten);
 
 	TestEqual(TEXT("Both batches are empty after the drain"), Ordinary.Num() + Forced.Num(), 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FTsRepRelevancyBatch_RetryPreservesPlayerTier,
+	"RepMultiThreads.RelevancyBatch.RetryPreservesPlayerTier",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FTsRepRelevancyBatch_RetryPreservesPlayerTier::RunTest(const FString&)
+{
+	constexpr ETsRepFunType Expected[] = { ERepFun_ObjPlayer_Tier1, ERepFun_ObjPlayer_Tier2,
+		ERepFun_ObjPlayer_Tier3, ERepFun_ObjPlayer_TierMax, ERepFun_ObjPlayer_Tier1 };
+	TArray<TPair<ETsRepFunType, FServerResendObjectPropertiesData>> Retries;
+	TMap<FUInt96, double> RecentSends;
+	const FUInt96 OtherPair = MakeKey(99, 42);
+	RecentSends.Add(OtherPair, 100.0);
+	for (int32 Id = 0; Id < UE_ARRAY_COUNT(Expected); ++Id)
+	{
+		// An opaque player ID and a worker assignment are independent namespaces.
+		const uint64 Player = 0x1122334455667788ull + 8 * Id;
+		const FUInt96 Key = MakeKey(Player, 42);
+		RecentSends.Add(Key, 100.0);
+		const FServerResendObjectPropertiesData Failed{ Player, 42, Id, Player + 1, Player + 2 };
+		QueueFailedPropertyRetry(Retries, RecentSends, GetTriggerTypeByUniqueId(Id), Failed);
+		if (!TestEqual(TEXT("One retry for each failure"), Retries.Num(), Id + 1)) return false;
+		const auto& Retry = Retries.Last();
+		TestTrue(TEXT("Retry retains the owning worker"), Retry.Key == Expected[Id]);
+		TestEqual(TEXT("Player"), Retry.Value.PlayerUniqueId, Player);
+		TestEqual(TEXT("Object"), Retry.Value.ObjectUniqueId, Failed.ObjectUniqueId);
+		TestEqual(TEXT("Retry budget advances once"), Retry.Value.RetryCount, Id + 1);
+		TestEqual(TEXT("Generation"), Retry.Value.EndpointGeneration, Failed.EndpointGeneration);
+		TestEqual(TEXT("Session"), Retry.Value.PrimarySessionToken, Failed.PrimarySessionToken);
+		TestFalse(TEXT("Failed serialization cannot throttle its own retry"), RecentSends.Contains(Key));
+		TestTrue(TEXT("Other recipients stay throttled"), RecentSends.Contains(OtherPair));
+	}
 	return true;
 }
 

@@ -9,6 +9,30 @@
 #include "HAL/ThreadManager.h"
 #include "RepUtils.h"
 #include "AllRepDiagnosticsCollector.h"
+#if UE_BUILD_DEVELOPMENT
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogTsRepWorkerTrace, Display, All);
+
+void FTsRepRunnable::TraceWorkerPath(const EWorkerTracePath Path, const uint64 PlayerId) const
+{
+	if (!ShouldTraceWorkerPath(Path) || (PlayerId == REPLAY_CLIENT_UNIQUE_ID && Path != EWorkerTracePath::RpcProfiled)) return;
+	const uint32 CurrentThreadId = FPlatformTLS::GetCurrentThreadId();
+	if (CurrentThreadId != GetWorkerThreadId() || IsInGameThread()) return;
+
+	static constexpr const TCHAR* Names[] = {
+		TEXT("PropertyQueued"), TEXT("VariablesQueued"), TEXT("RpcQueued"), TEXT("PropertySent"),
+		TEXT("RpcSent"), TEXT("PropertyReceived"), TEXT("RpcReceived"), TEXT("RpcProfiled")
+	};
+	static_assert(UE_ARRAY_COUNT(Names) == static_cast<uint8>(EWorkerTracePath::Count));
+	static_assert(UE_ARRAY_COUNT(Names) <= 8);
+	const uint8 Index = static_cast<uint8>(Path);
+	PendingWorkerTracePaths &= static_cast<uint8>(~(1u << Index));
+	UE_LOG(LogTsRepWorkerTrace, Display, TEXT("RMT_TRACE_WORKER path=%s type=%s id=%u player=%llu"),
+		Names[Index], *ThreadName, CurrentThreadId, PlayerId);
+}
+#endif
 
 DEFINE_LOG_CATEGORY(LogTsRepThread);
 
@@ -143,6 +167,9 @@ FTsRepRunnable::~FTsRepRunnable()
 bool FTsRepRunnable::Init()
 {
 	CachedThreadId.Store(FPlatformTLS::GetCurrentThreadId());
+#if UE_BUILD_DEVELOPMENT
+	PendingWorkerTracePaths = FParse::Param(FCommandLine::Get(), TEXT("RmtTraceWorkers")) ? MAX_uint8 : 0;
+#endif
 	bPlayingReplay.AtomicSet(false);
 	bRunning.AtomicSet(true);
 	return true;
@@ -337,6 +364,10 @@ void FTsRepRunnable::Tick(const float DeltaTimeSeconds)
 			if (bIsProfileThread)
 			{
 				ServerTickStatData();
+#if UE_BUILD_DEVELOPMENT
+				// This aggregate belongs to the server, independent of a particular player.
+				if (NetProfileInfo.SentRPCCount > 0) TraceWorkerPath(EWorkerTracePath::RpcProfiled, 0);
+#endif
 				// Periodic reliability summary log (Log-level, throttled). Profile-thread is
 				// the right place: NetProfileInfo was just rolled up by ServerTickStatData()
 				// and nothing else mutates it on this thread.

@@ -2766,9 +2766,21 @@ void FTsRepRunnable::ReadMessageFromClient(
 				// race a second Store operation and strand the next executable ID.
 				const auto Admission = Receipts->Begin(RPCIDPendingAcked, BufferDataSize, MoveTemp(Dispatch));
 				if (Admission == FTsRepReliableRpcReceiver::EAdmission::Executed) Acknowledge(OutMsgId);
-				else if (Admission == FTsRepReliableRpcReceiver::EAdmission::Execute) Dispatch();
+				else if (Admission == FTsRepReliableRpcReceiver::EAdmission::Execute)
+				{
+#if UE_BUILD_DEVELOPMENT
+					TraceWorkerPath(EWorkerTracePath::RpcReceived, OutUniquePlayerId);
+#endif
+					Dispatch();
+				}
 			}
-			else Dispatch();
+			else
+			{
+#if UE_BUILD_DEVELOPMENT
+				TraceWorkerPath(EWorkerTracePath::RpcReceived, OutUniquePlayerId);
+#endif
+				Dispatch();
+			}
 			FMemory::Free(NewBlock);
 		}
 		break;
@@ -5751,6 +5763,19 @@ void FTsRepRunnable::FinishNetGUIDResendLimitTest(const bool bPassed, const FStr
 	CleanupNetGUIDResendLimitTestState();
 }
 
+// A failed snapshot must return to the worker that owns this player's archive.
+// Preserve its session fence, even when splitting a batch into individual retries.
+void QueueFailedPropertyRetry(
+	TArray<TPair<ETsRepFunType, FServerResendObjectPropertiesData>>& Retries,
+	TMap<FUInt96, double>& RecentSends,
+	const ETsRepFunType PlayerTier, FServerResendObjectPropertiesData Failed)
+{
+	// The receive-side throttle recorded this attempt before serialization failed.
+	RecentSends.Remove(FUInt96(Failed.PlayerUniqueId, Failed.ObjectUniqueId));
+	++Failed.RetryCount;
+	Retries.Emplace(PlayerTier, Failed);
+}
+
 void FTsRepRunnable::ServerTickPendingData()
 {
 	IS_TS_REP_THREAD()
@@ -6135,7 +6160,7 @@ void FTsRepRunnable::ServerTickPendingData()
 	if (IsTriggerInRange(ERepFun_ObjPlayer_Tier1, ERepFun_ObjPlayer_TierMax))
 	{
 		// Handle Resend Request.
-		TArray<TPair<uint8, FServerResendObjectPropertiesData>> NextRoundRetryList;
+		TArray<TPair<ETsRepFunType, FServerResendObjectPropertiesData>> NextRoundRetryList;
 		// Bandwidth Control Helper.
 		auto LambdaIsRecentSent = [](PLAYER_UNIQUE_TYPE InPlayerUniqueId, OBJECT_UNIQUE_TYPE InObjUniqueId)
 			{
@@ -6263,15 +6288,7 @@ void FTsRepRunnable::ServerTickPendingData()
 						{
 							if ((GIsPendingResendWhenRequestNewlyAddedFailedEnabled || ObjTsRepArchive->IsValid()) && !PendingData->IsExceedTryCount() && FServerBroadcastClientsData::Get().Contains(PendingData->PlayerUniqueId))
 							{
-								// Retry next round.
-								NextRoundRetryList.Add(TPair<uint8, FServerResendObjectPropertiesData>(
-									RepFunToPlayer,
-									FServerResendObjectPropertiesData{
-										PendingData->PlayerUniqueId,
-										PendingData->ObjectUniqueId,
-										PendingData->RetryCount + 1,
-										PendingData->EndpointGeneration,
-										PendingData->PrimarySessionToken}));
+								QueueFailedPropertyRetry(NextRoundRetryList, sRecentResendObjPropertiesMap, RepFunToPlayer, *PendingData);
 							}
 							else if (!ObjTsRepArchive->IsValid())
 							{
@@ -6312,26 +6329,6 @@ void FTsRepRunnable::ServerTickPendingData()
 			};
 			ExecuteResendForRoute(PendingData, ProcessPendingData);
 			delete PendingData;
-		}
-		if (NextRoundRetryList.Num() > 0)
-		{
-			// Move the array into the lambda to avoid copying a potentially large container
-			FTsRep::Task().AddDelayTask([RetryList = MoveTemp(NextRoundRetryList)]()
-				{
-					for (auto& RetryDataPair : RetryList)
-					{
-						FTsRep::Thread()[static_cast<ETsRepFunType>(RetryDataPair.Key)]->RequestResendObjectProperties(
-							RetryDataPair.Value.PlayerUniqueId,
-							RetryDataPair.Value.ObjectUniqueId,
-							RetryDataPair.Value.RetryCount,
-							RetryDataPair.Value.EndpointGeneration,
-							RetryDataPair.Value.PrimarySessionToken);
-					}
-				}
-#if !UE_BUILD_SHIPPING
-				, FString::Printf(TEXT("RetryResendObjectProperties_Task_%llu"), FPlatformTime::Cycles())
-#endif
-				, GObjectPropertyResendDelayFrames);
 		}
 		while (const auto* PendingData = PendingToResendObjectsPropertiesList.Pop())
 		{
@@ -6438,19 +6435,9 @@ void FTsRepRunnable::ServerTickPendingData()
 							{
 								if (ObjTsRepArchive->IsValid())
 								{
-									const PLAYER_UNIQUE_TYPE InPlayerUniqueId = PendingData->PlayerUniqueId;
-									const uint64 EndpointGeneration = PendingData->EndpointGeneration;
-									const uint64 PrimarySessionToken = PendingData->PrimarySessionToken;
-									FTsRep::Task().AddDelayTask([InPlayerUniqueId, ObjectUniqueId, EndpointGeneration, PrimarySessionToken]()
-										{
-											FTsRep::Thread()[ERepFun_ObjPlayer_Tier1]->RequestResendObjectProperties(
-												InPlayerUniqueId, ObjectUniqueId, 1,
-												EndpointGeneration, PrimarySessionToken);
-										}
-#if !UE_BUILD_SHIPPING
-										, FString::Printf(TEXT("RetryResendObjectProperties_Single_Task_%llu_%u"), FPlatformTime::Cycles(), ObjectUniqueId)
-#endif
-										, GObjectPropertyResendDelayFrames);
+									QueueFailedPropertyRetry(NextRoundRetryList, sRecentResendObjPropertiesMap, RepFunToPlayer,
+										{PendingData->PlayerUniqueId, ObjectUniqueId, 0,
+										 PendingData->EndpointGeneration, PendingData->PrimarySessionToken});
 								}
 								else
 								{
@@ -6484,6 +6471,25 @@ void FTsRepRunnable::ServerTickPendingData()
 			};
 			ExecuteResendForRoute(PendingData, ProcessPendingData);
 			delete PendingData;
+		}
+		if (!NextRoundRetryList.IsEmpty())
+		{
+			FTsRep::Task().AddDelayTask([RetryList = MoveTemp(NextRoundRetryList)]()
+				{
+					for (const auto& Retry : RetryList)
+					{
+						const auto& Data = Retry.Value;
+						// A scheduled retry is already bounded by the retry count. The
+						// enqueue cache would otherwise discard it as a routine duplicate.
+						FTsRep::Thread()[Retry.Key]->RequestResendObjectProperties(
+							Data.PlayerUniqueId, Data.ObjectUniqueId, Data.RetryCount,
+							Data.EndpointGeneration, Data.PrimarySessionToken, true);
+					}
+				}
+#if !UE_BUILD_SHIPPING
+				, FString::Printf(TEXT("RetryResendObjectProperties_Task_%llu"), FPlatformTime::Cycles())
+#endif
+				, GObjectPropertyResendDelayFrames);
 		}
 	}
 	if (IsTriggerEnabled(ERepFun_ObjRelevancy))
@@ -9798,6 +9804,10 @@ void FTsRepRunnable::ServerTickSendingData()
 
 			// Send Immediately.
 			FTsRepWriter_BunchData MergeWriter;
+#if UE_BUILD_DEVELOPMENT
+			bool bContainsObjectProperty = false;
+			bool bContainsRPC = false;
+#endif
 			bool bHasReliableBunch = false;
             bool bHasRecoveryBunch = false;
 			const uint64 SendEndpointGeneration =
@@ -9935,8 +9945,16 @@ void FTsRepRunnable::ServerTickSendingData()
 				// Stat.
 				STAT_ADDITION(NumBunches, 1)
 
+#if UE_BUILD_DEVELOPMENT
+				// Only count bunches committed to this packet, after schema/size checks.
+				bContainsObjectProperty |= LastRawDataType >= EServerRawDataType::DataType_ObjSpecify &&
+					LastRawDataType <= EServerRawDataType::DataType_ObjSpecify2B_Reliable;
+#endif
 				if (FServerRawDataTypeHelper_IsRPC(LastRawDataType))
 				{
+#if UE_BUILD_DEVELOPMENT
+					bContainsRPC = true;
+#endif
 					STAT_ADDITION(SentRPCBytes, PendingData->DataSize)
 					STAT_ADDITION(SentRPCCount, 1)
 				}
@@ -9966,6 +9984,10 @@ void FTsRepRunnable::ServerTickSendingData()
             }
             if (BunchesSent > 0)
 			{
+#if UE_BUILD_DEVELOPMENT
+				if (bContainsObjectProperty) TraceWorkerPath(EWorkerTracePath::PropertySent, ToPlayerUniqueId);
+				if (bContainsRPC) TraceWorkerPath(EWorkerTracePath::RpcSent, ToPlayerUniqueId);
+#endif
 				// Keep the Client Alive.
 				DidSentMsgPlayerList.Add(ToPlayerUniqueId);
 				if (LOG_DEBUG_ENABLE_WITH_UNIQUE_PLAYER_ID(ToPlayerUniqueId) && BunchesSent > 0)
@@ -10599,6 +10621,14 @@ SIZE_T FTsRepRunnable::PushObjData(const void* Data, const SIZE_T DataSizeBytes,
 		InWireSchemaGeneration
 	)) return 0;
 
+#if UE_BUILD_DEVELOPMENT
+	// Per-player payload after serialization and queue admission, not the initial
+	// game-thread value broadcast to every tier.
+	if (InDSPort == 0 && bEnforceLocalTracking)
+	{
+		TraceWorkerPath(EWorkerTracePath::PropertyQueued, InPlayerUniqueId);
+	}
+#endif
 #if !UE_BUILD_SHIPPING
 	if (FTsRep::Cache().bIsNetProfileEnabled && FTsRep::Cache().bBandwidthRecordsStreamEnabled)
 	{
@@ -10651,6 +10681,18 @@ SIZE_T FTsRepRunnable::PushRawData(const void* Data, const SIZE_T DataSizeBytes,
 			MoveTemp(InWireSchemaEpoch),
 			InWireSchemaGeneration)) return 0;
 
+#if UE_BUILD_DEVELOPMENT
+	if (FServerRawDataTypeHelper_IsRPC(InRawDataType))
+	{
+		TraceWorkerPath(EWorkerTracePath::RpcQueued, InPlayerUniqueId);
+	}
+	else if (InRawDataType == EServerRawDataType::DataType_Global ||
+		InRawDataType == EServerRawDataType::DataType_PlayerSpecify ||
+		InRawDataType == EServerRawDataType::DataType_PlayerSpecify_Reliable)
+	{
+		TraceWorkerPath(EWorkerTracePath::VariablesQueued, InPlayerUniqueId);
+	}
+#endif
 #if !UE_BUILD_SHIPPING
 	if (FTsRep::Cache().bIsNetProfileEnabled && FTsRep::Cache().bBandwidthRecordsStreamEnabled)
 	{

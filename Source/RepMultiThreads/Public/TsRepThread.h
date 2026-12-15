@@ -1591,6 +1591,20 @@ private:
 
 	TAtomic<uint32> CachedThreadId{0};
 
+#if UE_BUILD_DEVELOPMENT
+	// Worker-owned. Only trace the first live, accepted payload on each path.
+	enum class EWorkerTracePath : uint8
+	{
+		PropertyQueued, VariablesQueued, RpcQueued, PropertySent, RpcSent, PropertyReceived, RpcReceived, RpcProfiled, Count
+	};
+	bool ShouldTraceWorkerPath(EWorkerTracePath Path) const
+	{
+		return (PendingWorkerTracePaths & (1u << static_cast<uint8>(Path))) != 0;
+	}
+	void TraceWorkerPath(EWorkerTracePath Path, uint64 PlayerId) const;
+	mutable uint8 PendingWorkerTracePaths = 0;
+#endif
+
 	// Client-side packet ID manager for missing packet detection
 	FPacketIDManager PacketIDManager;
 
