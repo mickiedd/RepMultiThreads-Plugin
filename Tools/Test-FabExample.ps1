@@ -56,7 +56,8 @@ try {
     foreach ($Target in 'RmtHostEditor','RmtHost') {
         $Log = Join-Path $Root "$Target.log"
         Write-Host "Building $Target. Log at $Log"
-        & $Build $Target Win64 Development "-Project=$Project" -WaitMutex -NoHotReloadFromIDE -NoXGE -DisableAdaptiveUnity -NoPCH "-MaxParallelActions=$MaxParallelActions" *> $Log
+        # Different engine versions have separate mutexes but share UBT's default log.
+        & $Build $Target Win64 Development "-Project=$Project" "-Log=$Root\$Target-UBT.log" -WaitMutex -NoHotReloadFromIDE -NoXGE -DisableAdaptiveUnity -NoPCH "-MaxParallelActions=$MaxParallelActions" *> $Log
         if ($LASTEXITCODE) { throw "$Target failed ($LASTEXITCODE). See $Log" }
     }
 } finally {

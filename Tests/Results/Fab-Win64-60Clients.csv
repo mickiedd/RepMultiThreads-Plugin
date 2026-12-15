@@ -1,0 +1,5 @@
+engine,family,clients,workers,rounds,actor_checks,client_rpc_events,multicast,owner,observer,pulse,server_reports
+5.8.4,IPv4,60,8,6,21600,54000,18000,300,17700,18000,360
+5.8.4,IPv6,60,8,6,21600,54000,18000,300,17700,18000,360
+5.9.0,IPv4,60,8,6,21600,54000,18000,300,17700,18000,360
+5.9.0,IPv6,60,8,6,21600,54000,18000,300,17700,18000,360

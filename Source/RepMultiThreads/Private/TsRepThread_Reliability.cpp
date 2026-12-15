@@ -2229,7 +2229,7 @@ void FTsRepRunnable::ProcessMissingBunchPacketIdCheck(uint16 InDividedPacketID, 
 			++FTsRep::Thread()[ERepFun_Main]->ClientProfileInfo.RequestMissingPacketIdCount;
 
 			UE_LOG(LogTsRepThread, Log,
-				TEXT("[Reliability][Client] >>> PERIODIC CHECK sent: ExpectedNextPacketID=%d TotalRequestCount=%d"),
+				TEXT("[Reliability][Client] >>> PERIODIC CHECK sent: ExpectedNextPacketID=%d TotalRequestCount=%llu"),
 				ExpectedNextPacketID,
 				FTsRep::Thread()[ERepFun_Main]->ClientProfileInfo.RequestMissingPacketIdCount);
 

@@ -618,7 +618,7 @@ SIZE_T FTsRepPropertyInfo::GetSerializedDataSize() const
 void FTsRepPropertyInfo::SetSerializedDataSize(const SIZE_T InDataSize)
 {
 	if (GIsDiffDebugEnabled && SerializedDataSize != InDataSize)
-		UE_LOG(LogTsRep, Warning, TEXT("%s: Key[%s] SerializedDataSize[%llu -> %llu]."),
+		UE_LOG(LogTsRep, Warning, TEXT("%s: Key[%s] SerializedDataSize[%zu -> %zu]."),
 		   ANSI_TO_TCHAR(__FUNCTION__),
 		   *Key,
 		   SerializedDataSize,
@@ -1271,7 +1271,7 @@ void* FTsRepPropertyInfo::SetAndReturnBufferValuePtr(const SIZE_T InDataSize)
 		TsRepWriter.CopyFrom(Data, DataSize);
 
 		if (GIsDiffDebugEnabled && SerializedDataSize != InDataSize)
-			UE_LOG(LogTsRep, Warning, TEXT("%s: Key[%s] SerializedDataSize[%llu -> %llu]."),
+			UE_LOG(LogTsRep, Warning, TEXT("%s: Key[%s] SerializedDataSize[%zu -> %zu]."),
 				   ANSI_TO_TCHAR(__FUNCTION__),
 				   *Key,
 				   SerializedDataSize,
@@ -1284,7 +1284,7 @@ void* FTsRepPropertyInfo::SetAndReturnBufferValuePtr(const SIZE_T InDataSize)
 		FMemory::Memzero(Data, DataSize);
 		// checkf((Type != NS_BigInt && Type != NS_BigUInt) || InDataSize == sizeof(int64), TEXT("%s,%d,%d"), *Key, DataSize, InDataSize);
 		SerializedDataSize = InDataSize;
-		checkf(Type != NS_Vector || DataSize >= sizeof(FVector), TEXT("%s,%d,%d"), *Key, DataSize, SerializedDataSize);
+		checkf(Type != NS_Vector || DataSize >= sizeof(FVector), TEXT("%s,%zu,%zu"), *Key, DataSize, SerializedDataSize);
 
 		check(InDataSize <= DataSize)
 
@@ -1324,7 +1324,7 @@ T* FTsRepPropertyInfo::GetValuePtr()
 			DataSize = sizeof(FString);
 		}
 		// checkf((Type != NS_BigInt && Type != NS_BigUInt) || sizeof(T) == sizeof(int64), TEXT("%s,%d,%d"), *Key, sizeof(T), SerializedDataSize);
-		checkf(Type != NS_Vector || sizeof(T) == sizeof(FVector), TEXT("%s,%d,%d"), *Key, sizeof(T), SerializedDataSize);
+		checkf(Type != NS_Vector || sizeof(T) == sizeof(FVector), TEXT("%s,%zu,%zu"), *Key, sizeof(T), SerializedDataSize);
 	}
 	return static_cast<T*>(Data);
 }
@@ -2229,7 +2229,7 @@ FString FTsRepArchive::ToString()
 		// Property details with consistent alignment
 		Result += FString::Printf(TEXT("      Type              : %s\n"), *UEnum::GetValueAsString(Prop.Type));
 		Result += FString::Printf(TEXT("      Index             : %d\n"), GetPropertyIndex(Prop.Key));
-		Result += FString::Printf(TEXT("      Size              : %llu bytes\n"), Prop.GetSerializedDataSize());
+		Result += FString::Printf(TEXT("      Size              : %zu bytes\n"), Prop.GetSerializedDataSize());
 		Result += FString::Printf(TEXT("      Reliable          : %s\n"), *UEnum::GetValueAsString(Prop.ReliableType));
 		Result += FString::Printf(TEXT("      LifetimeCondition : %s\n"), *UEnum::GetValueAsString(Prop.LifetimeCondition));
 		Result += FString::Printf(TEXT("      VisibleType       : %s\n"), *UEnum::GetValueAsString(Prop.VisibleType));
@@ -2623,7 +2623,7 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 	{
 		if (IsFixedSizeType(Prop.Type) && GetTypeSize(Prop.Type) * 8 < static_cast<int32>(PropBitSizes[Prop.Index]))
 		{
-			UE_LOG(LogTsRep, Error, TEXT("%ls: Object[%s,%s], Replication Properties Size (%d < %d) Error.(Index:%d, Key:%s, Type:%s, ReaderPosBits:%lld, ReaderNumBits:%lld, ReaderError:%s) %s"),
+			UE_LOG(LogTsRep, Error, TEXT("%ls: Object[%s,%s], Replication Properties Size (%d < %u) Error.(Index:%d, Key:%s, Type:%s, ReaderPosBits:%lld, ReaderNumBits:%lld, ReaderError:%s) %s"),
 				ANSI_TO_TCHAR(__FUNCTION__),
 				*Object->GetName(),
 				Object->GetOuter() ? *Object->GetOuter()->GetName() : TEXT(""),
@@ -2934,7 +2934,7 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 					}
 					if (GIsNpDebugEnabled)
 					{
-						UE_LOG(LogTsRep, Log, TEXT(" - Optimized[%s = %f]: PropBitSize[%llu] > ActualBitSize[%d]."),
+						UE_LOG(LogTsRep, Log, TEXT(" - Optimized[%s = %f]: PropBitSize[%zu] > ActualBitSize[%d]."),
 							   *Prop.Key, Number,
 							   sizeof(Number) * 8, PropBitSize);
 					}
@@ -2982,7 +2982,7 @@ void FTsRepArchive::SerializeFromReader(FTsRepBitReader& Reader, UObject* Object
 					if (Reader.HasDebugInfo())
 					{
 						Reader.AppendDebugInfo(FString::Printf(
-							TEXT("%s=%llu"),
+							TEXT("%s=%lld"),
 							*Key,
 							BigInt));
 					}
@@ -3508,7 +3508,7 @@ bool FTsRepArchive::ApplyLODFactorAndCheckReliable(const uint64 InPlayerUniqueId
 			if (GIsLODDebugEnabled)
 			{
 				FString IPAndPort = FTsRepUtils::GetIPAndPortFromUniqueNumber(InPlayerUniqueId);
-				UE_LOG(LogTsRep, Log, TEXT("[LOD Skip] Property: %s, Player: [%llu](%s), TimeSinceSend: %.3fs, DeltaFactor: %.2f, Threshold: %.3fs, BytesSkipped: %d"),
+				UE_LOG(LogTsRep, Log, TEXT("[LOD Skip] Property: %s, Player: [%llu](%s), TimeSinceSend: %.3fs, DeltaFactor: %.2f, Threshold: %.3fs, BytesSkipped: %zu"),
 					*Property.Key,
 					InPlayerUniqueId,
 					*IPAndPort,
@@ -3977,7 +3977,7 @@ FTsRepChangedPropertyIndices FTsRepArchive::InnerWrite(const TBitArray<>& InBitL
 											Writer.WriteBit(ValueUInt64 >> (ModValue + PropBitValueSize) & 0);
 										}
 									}*/
-									TSREP_DBG_VAL(TEXT("%s:%lld"), *Prop.Key, ValueUInt64)
+									TSREP_DBG_VAL(TEXT("%s:%llu"), *Prop.Key, ValueUInt64)
 								}
 								break;
 							default:
@@ -3987,7 +3987,7 @@ FTsRepChangedPropertyIndices FTsRepArchive::InnerWrite(const TBitArray<>& InBitL
 							auto DeltaSize = Writer.GetNumBytes() - CurrentWriterNumBytes;
 							if (DeltaSize > 0)
 							{
-								TSREP_DBG_VAL(TEXT("(%d),"), DeltaSize)
+								TSREP_DBG_VAL(TEXT("(%lld),"), DeltaSize)
 							}
 							// check(Writer.GetNumBits() - CurrentWriterNumBits <= (sizeof(ETsRepNumberDataType) + sizeof(double)) * 8)
 							check(DeltaSize <= sizeof(ETsRepNumberDataType) + sizeof(double))
@@ -3998,7 +3998,7 @@ FTsRepChangedPropertyIndices FTsRepArchive::InnerWrite(const TBitArray<>& InBitL
 									ANSI_TO_TCHAR(__FUNCTION__),
 									*Prop.Key,
 									NumberData.DoubleValue,
-									NumberData.Type,
+									static_cast<int32>(NumberData.Type),
 									Writer.GetNumBits());
 							}
 						}
@@ -4090,7 +4090,7 @@ FTsRepChangedPropertyIndices FTsRepArchive::InnerWrite(const TBitArray<>& InBitL
 								ANSI_TO_TCHAR(__FUNCTION__),
 								*Prop.Key);
 						}
-						TSREP_DBG_VAL(TEXT("%s:%dB,"), *Prop.Key, PropByteSize)
+						TSREP_DBG_VAL(TEXT("%s:%uB,"), *Prop.Key, PropByteSize)
 						break;
 					}
 				case NS_Object:
@@ -4146,7 +4146,7 @@ FTsRepChangedPropertyIndices FTsRepArchive::InnerWrite(const TBitArray<>& InBitL
 #endif
 				// checkf((Writer.GetNumBits() - CurrentWriterNumBits) / 8 * 8 == Writer.GetNumBits() - CurrentWriterNumBits, TEXT("%s(%d Bits) Wrote:%d Bits, PropBitSize:%d"), *Prop.Key, PropBitSize, Writer.GetNumBits() - CurrentWriterNumBits, PropBitSize)
 				// checkf(Writer.GetNumBits() - CurrentWriterNumBits == PropBitSize, TEXT("%s(%d Bits) Wrote:%d Bits"), *Prop.Key, PropBitSize, Writer.GetNumBits() - CurrentWriterNumBits)
-				checkf(WrittenValueBytes == PropByteSize, TEXT("%s(%d Bytes) Wrote:%llu Bytes"), *Prop.Key, PropByteSize, WrittenValueBytes)
+				checkf(WrittenValueBytes == PropByteSize, TEXT("%s(%u Bytes) Wrote:%llu Bytes"), *Prop.Key, PropByteSize, WrittenValueBytes)
 				SerializedValueBytes += WrittenValueBytes;
 #if !UE_BUILD_SHIPPING
 			OutDebugStr.Append(DebugValueStr);

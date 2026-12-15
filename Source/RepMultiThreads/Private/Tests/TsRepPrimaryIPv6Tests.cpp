@@ -42,19 +42,26 @@ bool FTsRepPrimaryStartupScopeTest::RunTest(const FString& Parameters)
 	ISocketSubsystem* Subsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
 	if (!TestNotNull(TEXT("platform subsystem exists"), Subsystem)) return false;
 
-	// Exercise the engine parser. Whether it preserves the numeric scope or uses
-	// a fallback, the plugin must recover the explicit scope and address family.
+	// Exercise the same command line on both parsers. Unreal sees a valid
+	// address and the plugin restores the explicit scope after adapter lookup.
+	FString ScopedAddress;
+	for (const TCHAR* Invalid : { TEXT("-Multihome=fe80::1%7"), TEXT("-Multihome=fe80::1 -TsRepPrimaryScope=0"),
+		TEXT("-Multihome=fe80::1 -TsRepPrimaryScope=eth0"), TEXT("-Multihome=::1 -TsRepPrimaryScope=7"),
+		TEXT("-Multihome=127.0.0.1 -TsRepPrimaryScope=7"), TEXT("-TsRepPrimaryScope=7") })
+	{
+		TestFalse(TEXT("invalid primary scope rejected before engine parsing"), TsRepPrimaryIPv6::ReadMultihome(Invalid, ScopedAddress, Error));
+	}
 	TSharedRef<FInternetAddr> EngineBind = Subsystem->CreateInternetAddr(FNetworkProtocolTypes::IPv4);
 	{
 		const FString SavedCommandLine(FCommandLine::Get());
 		ON_SCOPE_EXIT { FCommandLine::Set(*SavedCommandLine); };
-		FCommandLine::Set(TEXT("-Multihome=fe80::1%7"));
-		const bool bEnginePreservedScopedMultihome = Subsystem->GetMultihomeAddress(EngineBind);
-		AddInfo(FString::Printf(TEXT("Engine scoped multihome parser returned %s; project pre-bind correction follows"),
-			bEnginePreservedScopedMultihome ? TEXT("success") : TEXT("fallback")));
+		FCommandLine::Set(TEXT("-Multihome=fe80::1 -TsRepPrimaryScope=7"));
+		TestTrue(TEXT("numeric scope parsed separately"), TsRepPrimaryIPv6::ReadMultihome(FCommandLine::Get(), ScopedAddress, Error));
+		TestEqual(TEXT("scope included in plugin bind address"), ScopedAddress, FString(TEXT("fe80::1%7")));
+		TestTrue(TEXT("engine parses unscoped link-local address"), Subsystem->GetMultihomeAddress(EngineBind));
 	}
 	EngineBind->SetPort(7777);
-	TestTrue(TEXT("numeric multihome scope restored"), TsRepPrimaryIPv6::ApplyMultihome(TEXT("fe80::1%7"), EngineBind, Error));
+	TestTrue(TEXT("numeric multihome scope restored"), TsRepPrimaryIPv6::ApplyMultihome(ScopedAddress, EngineBind, Error));
 	FTsRepEndpointKey Restored;
 	TestTrue(TEXT("restored bind converts to canonical endpoint"), FTsRepEndpointKey::FromInternetAddr(*EngineBind, Restored, true));
 	TestEqual(TEXT("native interface index survives engine bind boundary"), Restored.ScopeId, uint32(7));

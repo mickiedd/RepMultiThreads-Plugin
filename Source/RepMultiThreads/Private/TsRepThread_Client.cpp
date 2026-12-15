@@ -642,7 +642,7 @@ int32 FTsRepRunnable::ClientSendMessageLocked(
 		if (ClientSocket == nullptr)
 		{
 			UE_LOG(LogTsRepThread, Error, TEXT("Router not Initialized.(%d,%d,%d)"),
-				Type, Code, InClientConnectionPort);
+				static_cast<int32>(Type), Code, InClientConnectionPort);
 		}
 		return 0;
 	}
@@ -864,7 +864,7 @@ int32 FTsRepRunnable::ClientSendServerRPC(const uint16 InClientConnectionPort, c
 	// resend buffer already contains the trailer and the resend path replays it verbatim.
 	FinalizeC2SDatagram(TsRepWriter);
 
-	if (!EnsureMsgf(TsRepClientWire::FitsPublicDatagram(TsRepWriter.GetDataSize(), TS_REP_MAX_BUFFER_SIZE_CS), TEXT("ObjGUID:%llu, MsgId:%d, BufferSize:%d, DataSize:%d."), InObjGUID.ObjectId, InMsgId, InBuffer.Num(), TsRepWriter.GetDataSize())) return 0;
+	if (!EnsureMsgf(TsRepClientWire::FitsPublicDatagram(TsRepWriter.GetDataSize(), TS_REP_MAX_BUFFER_SIZE_CS), TEXT("ObjGUID:%llu, MsgId:%d, BufferSize:%d, DataSize:%zu."), InObjGUID.ObjectId, InMsgId, InBuffer.Num(), TsRepWriter.GetDataSize())) return 0;
 
 	if (bReliable)
 	{
@@ -1440,7 +1440,7 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 			FTsRep::Cache().DisorderCachedLastDividedPacketID(DividedPacketsID);
 		}
 		FMemory::Free(NewBlock);
-		UE_LOG(LogTsRepThread, Log, TEXT("[Divided - Packets] DividedPacketsID:%d, DividedPacketsPosition:%d/%d, Size:%llu."), DividedPacketsID, DividedPacketsPosition, DividedPacketsCount, NewBlockDataSize);
+		UE_LOG(LogTsRepThread, Log, TEXT("[Divided - Packets] DividedPacketsID:%d, DividedPacketsPosition:%d/%d, Size:%zu."), DividedPacketsID, DividedPacketsPosition, DividedPacketsCount, NewBlockDataSize);
 		if (bFragmentAccepted && !bReplay && OutAcceptedSessionGeneration)
 		{
 			*OutAcceptedSessionGeneration = ClientSessionGeneration.Load();
@@ -1700,7 +1700,7 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 				}
 				if (GIsTsRepThreadDebugEnabled || GIsObjSpecifyBufferDebugEnabled)
 				{
-					UE_LOG(LogTsRepThread, Log, TEXT("%s [DSPort: %d, Object: NetGUID(%u)] received [%d] bytes data From TsRepThread.%s"),
+					UE_LOG(LogTsRepThread, Log, TEXT("%s [DSPort: %d, Object: NetGUID(%llu)] received [%d] bytes data From TsRepThread.%s"),
 					   ANSI_TO_TCHAR(__FUNCTION__),
 					   FromDSPort,
 					   ActorGUID.ObjectId,
@@ -1736,7 +1736,7 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 			const auto RawDataSize = ServerSideDataReader.GetSizeLeft();
 			if (RawDataSize == 0 || RawDataSize > kMaxUDPPacketSize)
 			{
-				UE_LOG(LogTsRepThread, Error, TEXT("%s Invalid RawDataSize: %llu, Type:%d"),
+				UE_LOG(LogTsRepThread, Error, TEXT("%s Invalid RawDataSize: %zu, Type:%d"),
 					ANSI_TO_TCHAR(__FUNCTION__), RawDataSize, static_cast<int32>(RawDataType));
 				break;
 			}
@@ -1846,7 +1846,7 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 				const auto RawDataSize = ServerSideDataReader.GetSizeLeft();
 				if (RawDataSize == 0 || RawDataSize > kMaxUDPPacketSize)
 				{
-					UE_LOG(LogTsRepThread, Error, TEXT("%s Invalid RPC RawDataSize: %llu, Type:%d"),
+					UE_LOG(LogTsRepThread, Error, TEXT("%s Invalid RPC RawDataSize: %zu, Type:%d"),
 						ANSI_TO_TCHAR(__FUNCTION__), RawDataSize, static_cast<int32>(RawDataType));
 					break;
 				}
@@ -1974,7 +1974,7 @@ void FTsRepRunnable::ClientTickReceivingMessage(bool& bClientSentSomething)
 		{
 			break;
 		}
-		UE_LOG(LogTsRepThread, Log, TEXT("[Divided - Packets] Recovering FULL Packet CachedPacketDataSize:%llu."), CachedPacketDataSize);
+		UE_LOG(LogTsRepThread, Log, TEXT("[Divided - Packets] Recovering FULL Packet CachedPacketDataSize:%zu."), CachedPacketDataSize);
 		ClientReceivePacketData(CachedPacketDataSize, OutCachedPacketDataWriter.GetBuffer(), ReceivedObjDataList, ReceivedRawDataList, false, false, OutDividedPacketID);
 	}
 
@@ -2076,7 +2076,7 @@ void FTsRepRunnable::ClientTickReceivingMessage(bool& bClientSentSomething)
 							static const bool bAcceptanceHeartbeatEvidence = FParse::Param(FCommandLine::Get(), TEXT("TsRepIPv6Acceptance"));
 							if (bAcceptanceHeartbeatEvidence)
 							{
-								UE_LOG(LogTsRepThread, Display, TEXT("TsRep.Acceptance.Heartbeat wire=%llu generation=%llu"),
+								UE_LOG(LogTsRepThread, Display, TEXT("TsRep.Acceptance.Heartbeat wire=%llu generation=%u"),
 									CurrentWireSessionId, ThisPacketAcceptedSessionGeneration);
 							}
 #endif
@@ -2452,7 +2452,7 @@ void FTsRepRunnable::ClientTickCommonPendingData()
 							Str += FString::Printf(TEXT("  Object Name       : %s\n"), *Object->GetName());
 							Str += FString::Printf(TEXT("  IsValid           : %s\n"), bIsValid ? TEXT("✓ true") : TEXT("✗ false"));
 							Str += TEXT("  ─────────────────────────────────────────────────────────────────────\n");
-							Str += FString::Printf(TEXT("  UniqueID          : %lu\n"), FTsRepUtils::GetUniqueID(Object));
+							Str += FString::Printf(TEXT("  UniqueID          : %u\n"), FTsRepUtils::GetUniqueID(Object));
 							Str += FString::Printf(TEXT("  ClassIndex        : %d\n"), FTsRep::Cache().GetClassIndex(FTsRepUtils::GetUniqueID(Object)));
 							Str += FString::Printf(TEXT("  NetGUID           : %llu\n"), ObjNetGUID.ObjectId);
 							Str += TEXT("  ─────────────────────────────────────────────────────────────────────\n");
@@ -2634,7 +2634,7 @@ void FTsRepRunnable::ClientDispatchReceivedData()
 				PacketID,
 				*DebugInfo);
 		}
-		if (EnsureMsgf(RawDataSize > 0, TEXT("RawDataSize[%d]"), RawDataSize))
+		if (EnsureMsgf(RawDataSize > 0, TEXT("RawDataSize[%zu]"), RawDataSize))
 		{
 			TArray<uint8> InBuffer;
 			InBuffer.Append(static_cast<uint8*>(RawData), RawDataSize);
@@ -2675,7 +2675,7 @@ void FTsRepRunnable::ClientDispatchReceivedData()
 			}
 #if !UE_BUILD_SHIPPING
 #if STATS
-			, FThreadStats::IsCollectingData() ? FString::Printf(TEXT("ClientExecReceivedObjSpecificData ObjGUID:%u"), ActorGUID.ObjectId) : FString()
+			, FThreadStats::IsCollectingData() ? FString::Printf(TEXT("ClientExecReceivedObjSpecificData ObjGUID:%llu"), ActorGUID.ObjectId) : FString()
 #else
 			, FString()
 #endif
@@ -2713,7 +2713,7 @@ void FTsRepRunnable::ClientDispatchReceivedData()
 			// Wait to next round.
 			if (Index != DeferredCount) RawRecords[DeferredCount] = MoveTemp(RawRecords[Index]);
 			++DeferredCount;
-			UE_LOG(LogTsRepThread, Warning, TEXT("Skipping %s raw data (%d bytes) while waiting for archives. SharedReady=%s GlobalReady=%s"),
+			UE_LOG(LogTsRepThread, Warning, TEXT("Skipping %s raw data (%u bytes) while waiting for archives. SharedReady=%s GlobalReady=%s"),
 				*UEnum::GetValueAsString(RawDataType),
 				RawDataSize,
 				bSharedArchiveReady ? TEXT("true") : TEXT("false"),

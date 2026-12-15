@@ -1,8 +1,8 @@
-# RepMultiThreads for Unreal Engine 5.8
+# RepMultiThreads for Unreal Engine 5.8 and 5.9
 
 **English** · [简体中文](#简体中文)
 
-[Setup guide](Docs/GettingStarted.md) · [Five-client test replay](Fab/Media/RepMultiThreads-Demo.mp4) · [Support](https://github.com/mickiedd/RepMultiThreads-Plugin/issues)
+[Setup guide](Docs/GettingStarted.md) · [Package tests](Tests/Results/Fab-Preflight.md) · [Five-client test replay](Fab/Media/RepMultiThreads-Demo.mp4) · [Support](https://github.com/mickiedd/RepMultiThreads-Plugin/issues)
 
 RepMultiThreads is a source plugin for native C++ replication over IP. Unreal's actor channels handle actor creation and NetGUIDs. The plugin sends registered properties and RPCs over a separate UDP transport. With default settings the dedicated server uses eight replication workers, plus the router. Each client runs a receive worker. Property assignment, notification functions and RPC implementations run on the game thread.
 
@@ -46,6 +46,8 @@ The plugin defaults to `tsrep.MaxTsPendingTickRate=0.1`. A separate run with thi
 
 ## Install
 
+The repository descriptor targets UE 5.8. For a 5.9 source install, set `EngineVersion` to `5.9.0` in the project copy of `RepMultiThreads.uplugin`. The [packaging script](Fab/README.md) and test runner set this automatically in their generated copies.
+
 1. For a source install, copy `RepMultiThreads.uplugin`, `Source`, `Config`, `Resources` and `Docs` to `<Project>/Plugins/RepMultiThreads/`. For an engine installation through Fab, select the matching engine in Epic Games Launcher and leave the project plugin folder empty. Enable `RepMultiThreads` in **Edit → Plugins** and restart the editor. Keep one copy per project. The descriptor enables the bundled IP driver dependency.
 2. Add `"RepMultiThreads"` to your game module's dependencies in `.Build.cs`. Use a public dependency if public headers expose the plugin's types.
 3. Merge the following settings into `Config/DefaultEngine.ini`. The sample clears inherited net driver definitions. Restore other definitions your project needs, such as a beacon driver. If the project already has a game instance, derive it from `UTsGameInstanceBase` and select that subclass.
@@ -65,9 +67,9 @@ NetConnectionClassName=/Script/RepMultiThreads.GameNetConnection
 net.Iris.UseIrisReplication=0
 ```
 
-4. Build the project with UE 5.8. Use a **dedicated server and a separate process per client**. The transport owns one active game session per process. Listen servers, single-process multiplayer PIE and Iris are unsupported.
+4. Build the project with UE 5.8 or 5.9. Use a **dedicated server and a separate process per client**. The transport owns one active game session per process. Listen servers, single-process multiplayer PIE and Iris are unsupported.
 
-The default primary UDP port is 7777. The worker binds a loopback UDP port equal to the actual game port plus 10000. The router binds UDP 9527 by default and advertises its port to clients. Use `-TsRepRouterPort=<port>` to override it. Choose three distinct ports and keep the game port at or below 55535. For IPv6, see the `-IPv6` launch settings in [Tests/Run.ps1](Tests/Run.ps1).
+The default primary UDP port is 7777. The worker binds a loopback UDP port equal to the actual game port plus 10000. The router binds UDP 9527 by default and advertises its port to clients. Use `-TsRepRouterPort=<port>` to override it. Choose three distinct ports and keep the game port at or below 55535. For IPv6, see the `-IPv6` launch settings in [Tests/Run.ps1](Tests/Run.ps1). For a link-local address use `-Multihome=fe80::1 -TsRepPrimaryScope=7` with your own address and interface index. Avoid a percent suffix in the engine option.
 
 Use **Tools → Validate RepMultiThreads Setup** or run `RepMultiThreads.ValidateSetup` in the editor console. This read-only check reports driver, connection, game instance, Iris and UDP configuration problems. It cannot check live port availability or server command-line overrides. See the [installation and integration guide](Docs/GettingStarted.md) and [architecture diagram](Fab/Media/Architecture.png).
 
@@ -133,7 +135,7 @@ For RPCs, declare a reflected network function such as `UFUNCTION(NetMulticast, 
 
 ## Run the verification project
 
-On Windows, use a UE 5.8 installation with C++ build tools and an empty or new project directory. From the repository root, run the following commands in PowerShell.
+Use Windows, Unreal C++ build tools and a new project directory. Run the commands below in PowerShell from the repository root. For 5.9, use `-EngineRoot D:\UE_5.9` on every step, including staging and benchmarking. Use separate project folders for the two engine versions.
 
 ```powershell
 .\Tests\Run.ps1 -EngineRoot D:\UE_5.8 -ProjectDir C:\Temp\RmtHost -ClientCount 20 -Shipping
@@ -150,7 +152,7 @@ Each client owns one probe actor and observes every other probe. The initial sna
 
 The runner fails on missing or duplicate reports, inconsistent player identities, missing worker activity, timeouts, assertions, ensures, network process errors or abnormal exits. Per-process logs are in the generated project's `Saved/Verification` directory.
 
-By default the runtime test uses `UnrealEditor.exe -server` and `-game` with the null renderer. The Shipping check compiles and links the game target. It does not cook or launch a packaged game. Verification covers Win64 loopback. Other platforms and internet latency are untested. The socket implementation uses UE 5.8's private BSD socket headers for platform-specific bind options, so check those headers when upgrading Unreal.
+By default the runtime test uses `UnrealEditor.exe -server` and `-game` with the null renderer. The Shipping check compiles and links the game target. It does not cook or launch a packaged game. Verification covers Win64 loopback. Other platforms and internet latency are untested. The socket implementation uses Unreal's private BSD socket headers for platform-specific bind options, so check those headers when upgrading Unreal.
 
 ## Test reconnects and transport recovery
 
@@ -213,7 +215,9 @@ Measurement code lives in [RmtBenchmark.cpp](Tests/Host/Source/RmtHost/RmtBenchm
 
 [English](#repmultithreads-for-unreal-engine-58) · **简体中文**
 
-RepMultiThreads 是一款面向虚幻引擎 5.8 的原生 C++ 网络复制插件，以源码形式提供。引擎的 Actor 通道负责创建 Actor 并管理 NetGUID。插件通过独立的 UDP 通道发送已注册的属性和远程过程调用（RPC）。默认情况下，专用服务器运行 8 个复制工作线程和 1 个路由线程，每个客户端运行 1 个接收线程。属性赋值、复制通知和 RPC 实现仍在游戏线程上执行。
+[安装包验证结果](Tests/Results/Fab-Preflight.md) · [发布准备](Fab/README.md)
+
+RepMultiThreads 是一款面向虚幻引擎 5.8 和 5.9 的原生 C++ 网络复制插件，以源码形式提供。引擎的 Actor 通道负责创建 Actor 并管理 NetGUID。插件通过独立的 UDP 通道发送已注册的属性和远程过程调用（RPC）。默认情况下，专用服务器运行 8 个复制工作线程和 1 个路由线程，每个客户端运行 1 个接收线程。属性赋值、复制通知和 RPC 实现仍在游戏线程上执行。
 
 插件在运行时仅依赖虚幻引擎模块和平台的套接字库。其中，`UIpNetDriver` 来自引擎自带的 `OnlineSubsystemUtils`。为兼容已有的 C++ 代码，插件保留了原来的 `Ts` 命名。使用时无需安装脚本运行时、外部游戏模块、定制引擎补丁或独立的路由程序。
 
@@ -255,6 +259,8 @@ RepMultiThreads 是一款面向虚幻引擎 5.8 的原生 C++ 网络复制插件
 
 ### 安装
 
+仓库中的插件描述文件默认使用 UE 5.8。通过源码安装到 UE 5.9 时，请在项目内的 `RepMultiThreads.uplugin` 副本中将 `EngineVersion` 改为 `5.9.0`。[打包脚本](Fab/README.md)和测试脚本会自动设置生成副本的引擎版本。
+
 1. 源码安装时，将 `RepMultiThreads.uplugin`、`Source`、`Config`、`Resources` 和 `Docs` 复制到 `<Project>/Plugins/RepMultiThreads/`。通过 Fab 安装时，在 Epic Games 启动器中选择对应的引擎版本，无需再向项目中复制插件。在 **编辑 → 插件** 中启用 `RepMultiThreads` 并重启编辑器。只保留一份插件。插件描述文件会自动启用引擎自带的 IP 驱动依赖。
 2. 在游戏模块的 `.Build.cs` 中添加依赖项 `"RepMultiThreads"`。如果模块的公共头文件中使用了插件类型，请将其加入公共依赖。
 3. 将以下设置合并到 `Config/DefaultEngine.ini`。示例会清空继承的网络驱动定义。如果项目还需要其他驱动（如 Beacon 驱动），请将相应定义加回去。如果项目已有自定义的游戏实例类，请让它继承 `UTsGameInstanceBase`，然后将 `GameInstanceClass` 指向该子类。
@@ -274,9 +280,9 @@ NetConnectionClassName=/Script/RepMultiThreads.GameNetConnection
 net.Iris.UseIrisReplication=0
 ```
 
-4. 使用 UE 5.8 编译项目。请使用**专用服务器，并为每个客户端启动独立进程**。每个进程只能有一个活跃的游戏会话。插件不支持监听服务器、单进程多人 PIE 或 Iris。
+4. 使用 UE 5.8 或 5.9 编译项目。请使用**专用服务器，并为每个客户端启动独立进程**。每个进程只能有一个活跃的游戏会话。插件不支持监听服务器、单进程多人 PIE 或 Iris。
 
-主连接默认使用 UDP 端口 7777。工作线程在本地回环地址上绑定的 UDP 端口号为实际游戏端口号加 10000。路由器默认绑定 UDP 端口 9527，并将端口号告知客户端。可用 `-TsRepRouterPort=<port>` 修改路由端口。三个端口必须互不相同，且游戏端口号不得超过 55535。IPv6 启动参数请参阅 [Tests/Run.ps1](Tests/Run.ps1) 中的 `-IPv6` 设置。
+主连接默认使用 UDP 端口 7777。工作线程在本地回环地址上绑定的 UDP 端口号为实际游戏端口号加 10000。路由器默认绑定 UDP 端口 9527，并将端口号告知客户端。可用 `-TsRepRouterPort=<port>` 修改路由端口。三个端口必须互不相同，且游戏端口号不得超过 55535。IPv6 启动参数请参阅 [Tests/Run.ps1](Tests/Run.ps1) 中的 `-IPv6` 设置。绑定链路本地地址时可使用 `-Multihome=fe80::1 -TsRepPrimaryScope=7`，请按实际网卡替换地址和索引。请勿将百分号和索引拼入引擎的地址参数。
 
 在 **Tools → Validate RepMultiThreads Setup** 中检查设置，或在编辑器控制台中输入 `RepMultiThreads.ValidateSetup`。该工具只读检查网络驱动、连接类、游戏实例、Iris 和 UDP 端口配置。启动参数和端口实际占用情况仍需在运行时确认。参见[安装与接入指南](Docs/GettingStarted.md#简体中文)和[架构图](Fab/Media/Architecture.png)。
 
@@ -342,7 +348,7 @@ void AMyActor::PostActorCreated()
 
 ### 运行验证项目
 
-在 Windows 上安装 UE 5.8 和 C++ 构建工具，准备一个空目录或尚未创建的项目目录。在仓库根目录打开 PowerShell，运行以下命令。
+在 Windows 上安装 UE 5.8 或 5.9 和 C++ 构建工具，准备一个空目录。在仓库根目录打开 PowerShell，运行以下命令。使用 5.9 时，请为每条命令指定 `-EngineRoot D:\UE_5.9`，包括打包和基准测试。两个引擎版本需要单独的项目目录。
 
 ```powershell
 .\Tests\Run.ps1 -EngineRoot D:\UE_5.8 -ProjectDir C:\Temp\RmtHost -ClientCount 20 -Shipping
@@ -359,7 +365,7 @@ void AMyActor::PostActorCreated()
 
 出现上报缺失或重复、玩家身份不一致、缺少工作线程活动、超时、断言失败、触发 `ensure`、网络进程报错或异常退出时，脚本会判定测试失败。各进程的日志位于生成项目的 `Saved/Verification` 目录。
 
-默认情况下，运行时测试使用 `UnrealEditor.exe -server` 和 `-game`，并关闭渲染。Shipping 检查只编译和链接游戏目标，不会烘焙资源或启动打包后的游戏。验证范围限于 Win64 本地回环，其他平台及互联网环境下的延迟尚未测试。套接字实现使用了 UE 5.8 私有的 BSD 套接字头文件来设置平台特有的绑定选项，升级引擎时请检查这些头文件。
+默认情况下，运行时测试使用 `UnrealEditor.exe -server` 和 `-game`，并关闭渲染。Shipping 检查只编译和链接游戏目标，不会烘焙资源或启动打包后的游戏。验证范围限于 Win64 本地回环，其他平台及互联网环境下的延迟尚未测试。套接字实现使用了 UE 私有的 BSD 套接字头文件来设置平台特有的绑定选项，升级引擎时请检查这些头文件。
 
 ### 重连与丢包恢复测试
 

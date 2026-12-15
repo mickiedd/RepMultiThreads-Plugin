@@ -1,6 +1,6 @@
 # Preparing a Fab submission
 
-[Listing text](Listing.md) · [Thumbnail](Media/Thumbnail.png) · [Worker diagram](Media/Architecture.png) · [Benchmark](Media/Benchmark.png) · [Test replay](Media/RepMultiThreads-Demo.mp4)
+[Package test results](../Tests/Results/Fab-Preflight.md) · [Listing text](Listing.md) · [Thumbnail](Media/Thumbnail.png) · [Worker diagram](Media/Architecture.png) · [Benchmark](Media/Benchmark.png) · [Test replay](Media/RepMultiThreads-Demo.mp4)
 
 ## Build a candidate
 
@@ -17,6 +17,8 @@ $Plugin = ($Files | Where-Object { (Split-Path $_.Archive -Leaf) -like 'RepMulti
 
 `Package-Fab.ps1` packages a single source plugin and a separate example. It sets the target engine version on the packaged descriptors, checks the publisher headers and plugin icon, filters the file trees, and reads the ZIP entries back for verification. The example requires RepMultiThreads to be installed in the engine. It includes no project plugin copy.
 
+Extract each build into a new folder. The ZIPs use fixed timestamps to make repeated packaging reproducible. Extracting over a previously built project can cause UnrealBuildTool to reuse stale binaries. The example explicitly enables the engine's animation compression library and local online subsystem. UE 5.9 also needs the bundled Cascade plugin during cooking.
+
 `Test-FabBuild.ps1` extracts a trusted archive built from this checkout, runs AutomationTool's `BuildPlugin` for Win64, checks the three targets and inspects the output. It waits for the engine build lock, limits parallelism for the child process, and restores the previous environment. Successful runs save the archive hash, log location and binary output directory in `Saved/FabBuilds/<run>/Verified.json`. Use that binary build only for testing.
 
 ## Verify the example
@@ -32,7 +34,7 @@ $Destination = Join-Path $env:TEMP ("RmtExample-" + [guid]::NewGuid().ToString('
 .\Tools\Test-FabExample.ps1 -EngineRoot $Root -Verification $BuildRecord -Example $Example -Destination $Destination
 ```
 
-This builds Development Editor and Game with an external source copy. It restores the original project descriptor, sets aside project-built plugin DLLs and uses Unreal's process-local `UE_ADDITIONAL_PLUGIN_PATHS` to load the AutomationTool binaries. It checks the loaded paths and hashes, runs the runtime and editor suites, verifies five clients with reconnect on IPv4 and IPv6, then tests a 225 ms loss burst and 35 ms of injected delay. Results go to `VerifiedExample.json` and the example's `Saved` folder.
+This builds Development Editor and Game without precompiled headers using an external source copy. It restores the original project descriptor, sets aside project-built plugin DLLs and uses Unreal's process-local `UE_ADDITIONAL_PLUGIN_PATHS` to load the AutomationTool binaries. It checks the loaded paths and hashes, runs the runtime and editor suites, verifies five clients with reconnect on IPv4 and IPv6, then tests a 225 ms loss burst and 35 ms of injected delay. Results go to `VerifiedExample.json` and the example's `Saved` folder.
 
 ### Check the distribution channel separately
 

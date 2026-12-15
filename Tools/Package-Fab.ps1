@@ -169,7 +169,10 @@ $HostProject.EngineAssociation = $EngineVersion
 # the stock animation compression assets and local online subsystem that the
 # editor requests on startup, while keeping other optional plugins disabled.
 if ($HostProject.DisableEnginePluginsByDefault) {
-    foreach ($Bundled in 'ACLPlugin','OnlineSubsystemNull') {
+    $Defaults = @('ACLPlugin','OnlineSubsystemNull')
+    # In 5.9 Cascade owns the GPU simulation CVars read by RendererSettings.
+    if ($EngineVersion -eq '5.9') { $Defaults += 'Cascade' }
+    foreach ($Bundled in $Defaults) {
         if ($Bundled -notin $HostProject.Plugins.Name) {
             $HostProject.Plugins += [pscustomobject]@{ Name = $Bundled; Enabled = $true }
         }
@@ -187,12 +190,6 @@ if ($Preflight) {
     $Suffix += '-PREFLIGHT'
     $Status = 'Preflight package for local inspection. Do not submit this archive.'
     if (!$FabUrl) { Write-Warning 'Preflight only. FabURL is empty until a product ID is supplied.' }
-}
-if ($EngineVersion -eq '5.9') {
-    $Suffix += '-UNVERIFIED'
-    $Notice = 'UE 5.9 compatibility is unverified. Build and test both packages with UE 5.9 before claiming support.'
-    Write-Warning $Notice
-    $Status = "$Status $Notice".Trim()
 }
 if (!$Plugin.ContainsKey('Config/FilterPlugin.ini') -or
     $Utf8.GetString($Plugin['Config/FilterPlugin.ini']) -notmatch '(?m)^\s*/Docs/\.\.\.\s*$' -or

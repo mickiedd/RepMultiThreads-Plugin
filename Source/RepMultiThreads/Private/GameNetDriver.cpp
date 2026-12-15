@@ -160,9 +160,8 @@ bool UGameNetDriver::InitBase(bool bInitAsClient, FNetworkNotify* InNotify, cons
 		NetConnectionClassName = UGameNetConnection::StaticClass()->GetPathName();
 	}
 	bRequireTsRepPrimaryIPv6 = FParse::Param(FCommandLine::Get(), TEXT("TsRepPrimaryIPv6"));
-	PrimaryMultihomeAddress.Reset();
-	FParse::Value(FCommandLine::Get(), TEXT("Multihome="), PrimaryMultihomeAddress);
-	if (!TsRepPrimaryIPv6::PrepareStartup(bRequireTsRepPrimaryIPv6, bInitAsClient, PrimaryMultihomeAddress, Error))
+	if (!TsRepPrimaryIPv6::ReadMultihome(FCommandLine::Get(), PrimaryMultihomeAddress, Error) ||
+		!TsRepPrimaryIPv6::PrepareStartup(bRequireTsRepPrimaryIPv6, bInitAsClient, PrimaryMultihomeAddress, Error))
 	{
 		UE_LOG(LogNet, Error, TEXT("%s"), *Error);
 		return false;

@@ -28,6 +28,8 @@ net.Iris.UseIrisReplication=0
 4. After saving and restarting, choose **Tools → Validate RepMultiThreads Setup**. For log output only, enter `RepMultiThreads.ValidateSetup` in the editor console. Resolve the reported errors and check any warnings. The validator reads configuration for the current platform. It does not bind sockets, change files or predict launch overrides.
 5. Test a dedicated server and separate clients. Default UDP ports are 7777 for the game and 9527 for the router. The worker uses loopback on the actual game port plus 10000. Keep the game port at or below 55535, avoid collisions, and enable IPv6 dual-stack socket support on the server even for IPv4 clients. Override the router with `-TsRepRouterPort=PORT`. Remote clients need reachability to both the game and router ports. Keep the worker port local.
 
+For a link-local IPv6 bind, supply the interface index separately. For example, use `-TsRepPrimaryIPv6 -Multihome=fe80::1 -TsRepPrimaryScope=7` with the address and index of your network adapter. Windows needs a plain numeric address in Unreal's `-Multihome` option. Omit the scope for loopback and global addresses.
+
 ## Add a server-spawned actor
 
 This example uses `SpawnActor` at runtime. Actors loaded from a map do not use this `PostActorCreated` path. For struct properties, the native `NetSerialize` implementation must be able to run with a null package map.
@@ -84,5 +86,7 @@ On the server game thread, once clients know the actor, change `Sequence` and ca
 3. 在 **Tools → Validate RepMultiThreads Setup** 中检查设置，或在编辑器控制台输入 `RepMultiThreads.ValidateSetup`。检查器只读取配置，不会修改文件、绑定端口或检查命令行覆盖项。
 4. 上方示例适用于服务端通过 `SpawnActor` 动态生成的 Actor。直接从地图加载的 Actor 不会走这个 `PostActorCreated` 注册流程。服务端和客户端应以相同顺序注册属性。不要再通过原生复制列表发送同一属性。结构体的原生 `NetSerialize` 必须支持空的 PackageMap。RPC 所需的数据应作为参数传递，不能假定相应的属性已先到达。
 5. 游戏和路由器的默认 UDP 端口分别为 7777 和 9527。工作线程使用实际游戏端口加 10000 的本机回环端口。确保三个端口互不冲突，游戏端口不超过 55535。即使只连接 IPv4 客户端，服务端也需要支持双栈套接字。
+
+绑定 IPv6 链路本地地址时，请将网卡索引单独传入，例如 `-TsRepPrimaryIPv6 -Multihome=fe80::1 -TsRepPrimaryScope=7`。请替换为本机的地址和网卡索引。Windows 下的 `-Multihome` 只接受纯数字地址。回环地址和全局地址无需指定网卡索引。
 
 专用服务器对全部原生 Actor 的扫描频率为每秒一次，可能影响生成、原生属性和网络相关性变化。工作线程默认每 100 毫秒处理一次属性。设置 `tsrep.MaxTsPendingTickRate=0` 可按发布帧处理。游戏逻辑回调仍在游戏线程执行。WebSocket 统计默认关闭，仅在非 Shipping 构建中监听本机 IPv4 回环地址。请在目标部署环境中重新测量性能。

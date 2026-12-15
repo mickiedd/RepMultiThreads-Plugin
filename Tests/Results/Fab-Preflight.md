@@ -2,19 +2,29 @@
 
 The test machine ran Windows 11. All peers used loopback and a null renderer. Each server was a separate `UnrealEditor.exe -server` process. The public [benchmark](UE58-Win64-60Clients.md) measures a separate UE 5.8.4 performance run. These checks measure correctness.
 
-## UE 5.8.4
+## December 15, 2026
 
-| Check | Result |
-| --- | --- |
-| AutomationTool BuildPlugin | Passed Development Editor, Development Game and Shipping Game |
-| Separate RmtHost example | Development Editor and Game built without precompiled headers |
-| Runtime and editor automation | 283 runtime tests and 3 editor tests passed. The setup command accepted the example settings. |
-| Five clients, eight server workers | IPv4 and IPv6 each passed six rounds after client 1 disconnected and rejoined in the same process |
-| Transport recovery | All five clients triggered retransmission. All 300 reliable replies arrived and the final property values matched. |
-| Example README | Two clients, one reconnect and six rounds passed |
-| Larger regression test | 60 staged Development clients passed on IPv4 and IPv6 separately |
+| Win64 check | UE 5.8.4 | UE 5.9.0 |
+| --- | --- | --- |
+| AutomationTool BuildPlugin | 3/3 targets | 3/3 targets |
+| Separate example, Development Editor and Game | Both built | Both built |
+| Runtime tests | 283/283 | 283/283 |
+| Editor tests and live setup validation | 3/3, valid | 3/3, valid |
+| Example README, two clients and one reconnect | 6/6 rounds | 6/6 rounds |
+| Five clients with same-process reconnect, IPv4 and IPv6 | 6/6 per family | 6/6 per family |
+| Clients showing retransmission during loss test | 5/5 | 5/5 |
+| Reliable replies after loss and delay injection | 300/300 | 300/300 |
+| 60 uncapped clients, IPv4 | 6/6 rounds | 6/6 rounds |
+| 60 uncapped clients, IPv6 | 6/6 rounds | 6/6 rounds |
 
-The 60-client runs used the minimal [test host](../Host) and the plugin source. Each run verified 21,600 actor observations, 54,000 client-side RPC deliveries across the five update rounds and 360 client reports. Checks cover owner and skip-owner filtering, notifications, worker thread IDs and routing. The interactive example additionally enables Unreal's built-in ACL assets and local online subsystem to avoid editor startup warnings.
+The [per-run counts](Fab-Win64-60Clients.csv) come from four independent runs. Each used one dedicated server process, eight server workers and 60 staged Development clients. Each client checked 60 actors in the initial snapshot and five updates. Each run verified 21,600 actor observations, 360 reliable reports and 54,000 client RPC deliveries across the update rounds. Those deliveries included 18,000 multicasts, 300 owner-only calls, 17,700 skip-owner calls and 18,000 unreliable pulses. The runner also checked the worker thread IDs, owner and observer values, and notification counts.
+
+### Build and runtime details
+
+- BuildPlugin compiled Development Editor, Development Game and Shipping Game. The final source builds used unity compilation with precompiled headers and adaptive unity disabled. The UE 5.9 toolchain reported a dependency warning in Epic's bundled Fab plugin concerning ToolsetRegistry. The RepMultiThreads modules compiled without warnings.
+- The example project ships separately. It explicitly enables Unreal's ACL assets and local online subsystem. UE 5.9 also needs Cascade for the renderer settings queried during cook. The UE 5.9 client cook completed with zero errors and zero warnings. UE 5.8 used the existing minimal test host cook. In each case the staged executable matched the rebuilt Development Game executable.
+- The final UE 5.8 package was tested with the already compiled example host module after verifying that its source, configuration and project descriptor matched the example ZIP. The final UE 5.9 run built a fresh example from the ZIP. Both runs loaded external plugin binaries and exercised the editor validator and live game processes.
+- The IPv6 scope test passes an unscoped literal to the engine and restores the numeric interface index with `-TsRepPrimaryScope`. Network runs used loopback. They do not demonstrate connectivity over a physical link-local network.
 
 ## Reproduce the checks
 

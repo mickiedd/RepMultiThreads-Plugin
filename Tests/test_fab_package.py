@@ -73,6 +73,7 @@ class FabPackageTests(unittest.TestCase):
                     self.assertIn({"Name": PLUGIN, "Enabled": True}, project["Plugins"])
                     for bundled in ("ACLPlugin", "OnlineSubsystemNull"):
                         self.assertIn({"Name": bundled, "Enabled": True}, project["Plugins"])
+                    self.assertEqual({"Name": "Cascade", "Enabled": True} in project["Plugins"], version == "5.9")
                     self.assertIn("RmtHost/README.md", names)
                     self.assertFalse(any(n.endswith(".uplugin") for n in names))
 

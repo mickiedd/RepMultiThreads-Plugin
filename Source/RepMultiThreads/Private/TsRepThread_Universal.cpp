@@ -269,7 +269,7 @@ void FTsRepRunnable::ReadUniversalMessageFromLord(FTsRepReader& TsRepReader)
 	// Lambda Function to Check Object to Player is Relevancy or not.
 	auto LambdaIsRelevancyCheck = [&](const FVector& InObjLocation, const FVector& InPlayerLocation, const PLAYER_UNIQUE_TYPE InPlayerUniqueId)
 	{
-		EnsureMsgf(InObjLocation != FVector::Zero() && InPlayerLocation != FVector::Zero(), TEXT("%d,%d"), FromDSPort, OutNetGUID.ObjectId);
+		EnsureMsgf(InObjLocation != FVector::Zero() && InPlayerLocation != FVector::Zero(), TEXT("%d,%llu"), FromDSPort, OutNetGUID.ObjectId);
 		if (InObjLocation != FVector::Zero() &&
 			!FTsRepUtils::IsUniversalRelevancy(InObjLocation, InPlayerLocation)) // Check relevancy.
 		{

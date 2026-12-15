@@ -40,6 +40,15 @@ if ($Stage -in 'All','Build') {
     $TestProject = Get-Content -LiteralPath $Project -Raw | ConvertFrom-Json
     $TestDescriptor.EngineVersion = "$Line.0"
     $TestProject.EngineAssociation = $Line
+    # Keep the original 5.8 benchmark host. Match the 5.9 example's engine
+    # defaults, including the Cascade CVars required by RendererSettings at cook.
+    if ($Line -eq '5.9') {
+        foreach ($Bundled in 'ACLPlugin','OnlineSubsystemNull','Cascade') {
+            if ($Bundled -notin $TestProject.Plugins.Name) {
+                $TestProject.Plugins += [pscustomobject]@{ Name = $Bundled; Enabled = $true }
+            }
+        }
+    }
     $Utf8 = [Text.UTF8Encoding]::new($false)
     [IO.File]::WriteAllText($PluginFile, ($TestDescriptor | ConvertTo-Json -Depth 20), $Utf8)
     [IO.File]::WriteAllText($Project, ($TestProject | ConvertTo-Json -Depth 20), $Utf8)
@@ -50,10 +59,10 @@ if ($Stage -in 'All','Build') {
             Copy-Item -LiteralPath $From -Destination $Plugin -Recurse
         }
     }
-    & $Build RmtHostEditor Win64 Development "-Project=$Project" -WaitMutex -NoHotReloadFromIDE -NoXGE -NoUnity -MaxParallelActions=11
+    & $Build RmtHostEditor Win64 Development "-Project=$Project" "-Log=$ProjectDir\Saved\UBT-Editor.log" -WaitMutex -NoHotReloadFromIDE -NoXGE -NoUnity -MaxParallelActions=11
     if ($LASTEXITCODE) { throw "Editor build failed ($LASTEXITCODE)" }
     if ($Shipping) {
-        & $Build RmtHost Win64 Shipping "-Project=$Project" -WaitMutex -NoXGE -DisableAdaptiveUnity -MaxParallelActions=11
+        & $Build RmtHost Win64 Shipping "-Project=$Project" "-Log=$ProjectDir\Saved\UBT-Shipping.log" -WaitMutex -NoXGE -DisableAdaptiveUnity -MaxParallelActions=11
         if ($LASTEXITCODE) { throw "Shipping build failed ($LASTEXITCODE)" }
     }
     if ($StagedServer) {

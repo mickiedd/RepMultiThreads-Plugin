@@ -19,6 +19,7 @@ Choose which fields to register. Send a public score to relevant clients, keep p
 
 | Item | Details |
 | --- | --- |
+| Tested engines | UE 5.8.4 and UE 5.9.0 on Windows |
 | Code modules | RepMultiThreads (Runtime), RepMultiThreadsEditor (Editor) |
 | Platform | Windows x64 for development and runtime |
 | Networking | Dedicated server and a separate process per client. Requires dual-stack sockets on the server. |
@@ -28,6 +29,7 @@ Choose which fields to register. Send a public score to relevant clients, keep p
 | Supported fields | Booleans, numbers, enums, strings and native NetSerialize structs that support a null package map |
 | Exclusions | Iris, listen servers, single-process multiplayer PIE, arbitrary arrays and object references on the native macro property path |
 | Documentation | [English and Simplified Chinese](https://github.com/mickiedd/RepMultiThreads-Plugin/blob/main/Docs/GettingStarted.md) |
+| Verification | [Package test results and server configuration](https://github.com/mickiedd/RepMultiThreads-Plugin/blob/main/Tests/Results/Fab-Preflight.md) |
 | Support | [GitHub Issues](https://github.com/mickiedd/RepMultiThreads-Plugin/issues) |
 
 **Check the 1 Hz tradeoff before adopting this driver.** It affects all native replicated actors, including spawns, movement and ordinary replicated fields. Registered worker fields and RPCs have their own schedules. The UDP router and game port must be reachable by your clients.

@@ -3,6 +3,7 @@
 #include "TsRepPrimaryIPv6.h"
 
 #include "HAL/IConsoleManager.h"
+#include "Misc/Parse.h"
 #include "SocketSubsystem.h"
 #include "Sockets.h"
 #if PLATFORM_WINDOWS || PLATFORM_LINUX
@@ -62,6 +63,32 @@ namespace
 	}
 }
 
+bool ReadMultihome(const TCHAR* CommandLine, FString& OutAddress, FString& OutError)
+{
+	OutAddress.Reset();
+	OutError.Reset();
+	FParse::Value(CommandLine, TEXT("Multihome="), OutAddress);
+	// The BSD multihome parser calls inet_pton on the entire command-line value.
+	// On Windows an invalid literal can leave a stale, non-socket error for UE
+	// to translate. Only the plugin's parser should receive the interface index.
+	if (OutAddress.Contains(TEXT("%")))
+	{
+		OutError = TEXT("TsRep.InvalidPrimaryMultihome: pass the numeric interface separately with -TsRepPrimaryScope=<index>");
+		return false;
+	}
+	FString Scope;
+	if (!FParse::Value(CommandLine, TEXT("TsRepPrimaryScope="), Scope)) return true;
+	const FString Scoped = OutAddress + TEXT("%") + Scope;
+	FTsRepEndpointKey Endpoint;
+	if (!FTsRepEndpointKey::Parse(Scoped, 1, Endpoint, true) || !Endpoint.IsLinkLocal() || Endpoint.ScopeId == 0)
+	{
+		OutError = TEXT("TsRep.InvalidPrimaryScope: use a link-local IPv6 -Multihome address and a positive numeric -TsRepPrimaryScope");
+		return false;
+	}
+	OutAddress = Scoped;
+	return true;
+}
+
 bool PrepareStartup(const bool bRequireIPv6, const bool bInitAsClient,
 	const FString& Multihome, FString& OutError)
 {
@@ -69,7 +96,7 @@ bool PrepareStartup(const bool bRequireIPv6, const bool bInitAsClient,
 	if (!bRequireIPv6) return true;
 	if ((!bInitAsClient || !Multihome.IsEmpty()) && !ParseIPv6Bind(Multihome).IsValid())
 	{
-		OutError = TEXT("TsRep.PrimaryIPv6RequiresMultihome: use -Multihome=<numeric-native-IPv6> (link-local requires %interface-index)");
+		OutError = TEXT("TsRep.PrimaryIPv6RequiresMultihome: use -Multihome=<numeric-native-IPv6> (link-local requires -TsRepPrimaryScope=<index>)");
 		return false;
 	}
 	IConsoleVariable* DisableIPv6 = IConsoleManager::Get().FindConsoleVariable(TEXT("net.DisableIPv6"));

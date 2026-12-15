@@ -10,6 +10,8 @@ class FSocket;
 
 namespace TsRepPrimaryIPv6
 {
+	// Keep the address passed to Unreal's platform parser free of zone suffixes.
+	REPMULTITHREADS_API bool ReadMultihome(const TCHAR* CommandLine, FString& OutAddress, FString& OutError);
 	// Opt-in startup enables Unreal IPv6 resolution independently of the TsRep secondary gate.
 	REPMULTITHREADS_API bool PrepareStartup(bool bRequireIPv6, bool bInitAsClient,
 		const FString& Multihome, FString& OutError);

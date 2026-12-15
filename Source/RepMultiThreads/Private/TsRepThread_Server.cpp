@@ -3863,7 +3863,7 @@ FString FTsRepRunnable::BuildObjTsRepArchivesString(PLAYER_UNIQUE_TYPE FromPlaye
 
 			Str += FString::Printf(TEXT("[%d] "), ++Count);
 			Str += TEXT("─────────────────────────────────────────────────────────────────────────────\n");
-			Str += FString::Printf(TEXT("  PlayerUniqueId    : %llu\n"), Item.Key);
+			Str += FString::Printf(TEXT("  PlayerUniqueId    : %u\n"), Item.Key);
 			Str += FString::Printf(TEXT("  ArchiveHash       : %s\n"), PlayerArchiveHash.IsEmpty() ? TEXT("<empty>") : *PlayerArchiveHash);
 			Str += FString::Printf(TEXT("  PropertiesCount   : %d\n"), PlayerPropertiesCount);
 
@@ -4071,14 +4071,14 @@ void FTsRepRunnable::ProcessControlLifecycleCommand(const FCommonPendingData* Pe
 						EServerExecCmdType::Exec_SendMessage, 0,
 						FString::Printf(TEXT("%llu,%d,%s"),
 							UniquePlayerId,
-							EServerRawDataType::DataType_PlayerSpecify,
+							static_cast<int32>(EServerRawDataType::DataType_PlayerSpecify),
 							*PlayerSpecifyArchive->CalculatePropertiesHash()));
 				}
 				FTsRep::Thread()[ERepFun_Main]->ExecCommand(
 					EServerExecCmdType::Exec_SendMessage, 0,
 					FString::Printf(TEXT("%llu,%d,%s"),
 						UniquePlayerId,
-						EServerRawDataType::DataType_Global,
+						static_cast<int32>(EServerRawDataType::DataType_Global),
 						*FTsRep::Instance().GlobalRepArchive()->CalculatePropertiesHash()));
 			}
 				});
@@ -5034,7 +5034,7 @@ void FTsRepRunnable::ServerTickCommonPendingData()
 				static thread_local TMap<uint64, TSet<FString>> sCachedUniqueIds;
 				FServerAddNetTypeData ServerAddNetTypeData;
 				TsRepReader << ServerAddNetTypeData;
-				FString IdKey = FString::Printf(TEXT("%s_%u"), *ServerAddNetTypeData.Key, ServerAddNetTypeData.RawDataType);
+				FString IdKey = FString::Printf(TEXT("%s_%u"), *ServerAddNetTypeData.Key, static_cast<uint32>(ServerAddNetTypeData.RawDataType));
 				if (ServerAddNetTypeData.UniqueID == 0
 					|| !(sCachedUniqueIds.Contains(ServerAddNetTypeData.UniqueID) && sCachedUniqueIds[ServerAddNetTypeData.UniqueID].Contains(IdKey))
 					)
@@ -6323,11 +6323,11 @@ void FTsRepRunnable::ServerTickPendingData()
 										EServerExecCmdType::Exec_SendMessage, 0,
 										FString::Printf(TEXT("%llu,%d,%llu:%s"),
 											PendingData->PlayerUniqueId,
-											EServerRawDataType::DataType_ObjSpecify,
+											static_cast<int32>(EServerRawDataType::DataType_ObjSpecify),
 											PairData->NetGUID.ObjectId,
 											*ObjTsRepArchive->CalculatePropertiesHash()));
 								}
-								UE_LOG(LogTsRepThread, Warning, TEXT("%s [ -- Step.1 -- ] - [RequestNewlyAdded] Player:%llu, ObjectUniqueId:%u, NetGUID:%llu, Outer:%llu, DataSize:%d %s%s."),
+								UE_LOG(LogTsRepThread, Warning, TEXT("%s [ -- Step.1 -- ] - [RequestNewlyAdded] Player:%llu, ObjectUniqueId:%u, NetGUID:%llu, Outer:%llu, DataSize:%zu %s%s."),
 									*ThreadName,
 									PendingData->PlayerUniqueId,
 									PendingData->ObjectUniqueId,
@@ -6467,13 +6467,13 @@ void FTsRepRunnable::ServerTickPendingData()
 											EServerExecCmdType::Exec_SendMessage, 0,
 											FString::Printf(TEXT("%llu,%d,%llu:%s"),
 												PendingData->PlayerUniqueId,
-												EServerRawDataType::DataType_ObjSpecify,
+												static_cast<int32>(EServerRawDataType::DataType_ObjSpecify),
 												PairData->NetGUID.ObjectId,
 												*ObjTsRepArchive->CalculatePropertiesHash()));
 									}
 									if (LOG_DEBUG_ENABLE_WITH_UNIQUE_PLAYER_ID(PendingData->PlayerUniqueId))
 									{
-										UE_LOG(LogTsRepThread, Warning, TEXT("%s [ -- Step.1 -- ] - [RequestNewlyAdded] Player:%llu, ObjectUniqueId:%u, NetGUID:%llu, Outer:%llu, DataSize:%d %s%s."),
+										UE_LOG(LogTsRepThread, Warning, TEXT("%s [ -- Step.1 -- ] - [RequestNewlyAdded] Player:%llu, ObjectUniqueId:%u, NetGUID:%llu, Outer:%llu, DataSize:%zu %s%s."),
 											*ThreadName,
 											PendingData->PlayerUniqueId,
 											ObjectUniqueId,
@@ -6541,7 +6541,7 @@ void FTsRepRunnable::ServerTickPendingData()
 					}
 				}
 #if !UE_BUILD_SHIPPING
-				, FString::Printf(TEXT("RetryResendObjectProperties_Task_%llu"), FPlatformTime::Cycles())
+				, FString::Printf(TEXT("RetryResendObjectProperties_Task_%u"), FPlatformTime::Cycles())
 #endif
 				, GObjectPropertyResendDelayFrames);
 		}
@@ -6861,7 +6861,7 @@ bool FTsRepRunnable::WriteToArchiveAndPush(const EServerRawDataType RawDataType,
 	{
 		DebugStr = !InTsRepArchive->IsEverSent(InPlayerUniqueId)
 			// First time, print what's going been sent.
-			? FString::Printf(TEXT("[ -- Step.1 -- ] - [WriteToArchiveAndPush] First Time for Player: [%lld], DataType: [%s]:\n"),
+			? FString::Printf(TEXT("[ -- Step.1 -- ] - [WriteToArchiveAndPush] First Time for Player: [%llu], DataType: [%s]:\n"),
 				InPlayerUniqueId,
 				*UEnum::GetValueAsString(RawDataType))
 			: FString::Printf(TEXT("[ -- Step.1 -- ] - [WriteToArchiveAndPush] RawDataType[%s] "),
@@ -6979,7 +6979,7 @@ bool FTsRepRunnable::WriteToArchiveAndPush(const EServerRawDataType RawDataType,
 			FramedWriter))
 		{
 			UE_LOG(LogTsRepThread, Error,
-				TEXT("%s Failed to frame %s property payload for Player[%llu]. RawBytes[%d] Properties[%d]."),
+				TEXT("%s Failed to frame %s property payload for Player[%llu]. RawBytes[%lld] Properties[%d]."),
 				ANSI_TO_TCHAR(__FUNCTION__),
 				*UEnum::GetValueAsString(RawDataType),
 				InPlayerUniqueId,
@@ -8082,7 +8082,7 @@ void FTsRepRunnable::ServerTickTsRepArchive()
 					FString Ip;
 					uint16 Port;
 					FTsRepUtils::GetIPAndPortFromUniqueNumber(InPlayerUniqueId, Ip, Port);
-					UE_LOG(LogTsRepThread, Log, TEXT("%s [ -- Step.2.1 -- ] - [PushRawData][Reliable:%s] to PlayerUniqueId[%llu](%s:%u) PendingBytes[%llu] %s."),
+					UE_LOG(LogTsRepThread, Log, TEXT("%s [ -- Step.2.1 -- ] - [PushRawData][Reliable:%s] to PlayerUniqueId[%llu](%s:%u) PendingBytes[%zu] %s."),
 						*ThreadName,
 						InRPCData.Reliability != ETsRPCReliability::Unreliable ? TEXT("True") : TEXT("False"),
 						InPlayerUniqueId,
@@ -8674,7 +8674,7 @@ void FTsRepRunnable::ServerTickTsRepArchive()
 								TEXT("%s [Step.2.1] PushRawData distance violation (Reliable RPC):\n")
 								TEXT("  Obj    : %s(%u) NetCullDistance=%.2f AlwaysRelevant=%s Loc=(%.2f, %.2f, %.2f)%s\n")
 								TEXT("  Player : UniqueId=%llu %s:%u Loc=(%.2f, %.2f, %.2f)%s\n")
-								TEXT("  RPC    : Reliable=%s Relevancy=%s DataSizePush=%llu DebugStr=%s\n")
+								TEXT("  RPC    : Reliable=%s Relevancy=%s DataSizePush=%zu DebugStr=%s\n")
 								TEXT("  Result : Distance=%f  Threshold=%f  Delta=%f"),
 								*ThreadName,
 								*FObjGUIDCacheData::Get().GetObjName(ObjItr.Key), ObjItr.Key,
@@ -8720,7 +8720,7 @@ void FTsRepRunnable::ServerTickTsRepArchive()
 							FString Ip;
 							uint16 Port;
 							FTsRepUtils::GetIPAndPortFromUniqueNumber(PlayerUniqueId, Ip, Port);
-							UE_LOG(LogTsRepThread, Log, TEXT("%s [ -- Step.2.1 -- ] - [PushRawData][Reliable:%s, DataSizePush:%llu] to PlayerUniqueId[%llu](%s:%u) %s."),
+							UE_LOG(LogTsRepThread, Log, TEXT("%s [ -- Step.2.1 -- ] - [PushRawData][Reliable:%s, DataSizePush:%zu] to PlayerUniqueId[%llu](%s:%u) %s."),
 								*ThreadName,
 								TsRepRPCDataPair.Reliability != ETsRPCReliability::Unreliable ? TEXT("True") : TEXT("False"),
 								DataSizePush,
@@ -8826,7 +8826,7 @@ void FTsRepRunnable::ServerTickTsRepArchive()
 								TEXT("%s [Step.2.1] PushRawData distance violation (Regular RPC):\n")
 								TEXT("  Obj    : %s(%u) NetCullDistance=%.2f AlwaysRelevant=%s Loc=(%.2f, %.2f, %.2f)%s\n")
 								TEXT("  Player : UniqueId=%llu %s:%u Loc=(%.2f, %.2f, %.2f)%s\n")
-								TEXT("  RPC    : Reliable=%s Relevancy=%s DataSizePush=%llu DebugStr=%s\n")
+								TEXT("  RPC    : Reliable=%s Relevancy=%s DataSizePush=%zu DebugStr=%s\n")
 								TEXT("  Result : Distance=%f  Threshold=%f  Delta=%f"),
 								*ThreadName,
 								*FObjGUIDCacheData::Get().GetObjName(ObjItr.Key), ObjItr.Key,
@@ -8873,7 +8873,7 @@ void FTsRepRunnable::ServerTickTsRepArchive()
 							FString Ip;
 							uint16 Port;
 							FTsRepUtils::GetIPAndPortFromUniqueNumber(PlayerUniqueId, Ip, Port);
-							UE_LOG(LogTsRepThread, Log, TEXT("%s [ -- Step.2.1 -- ] - [PushRawData][Reliable:%s, DataSizePush:%llu] to PlayerUniqueId[%llu](%s:%u) %s."),
+							UE_LOG(LogTsRepThread, Log, TEXT("%s [ -- Step.2.1 -- ] - [PushRawData][Reliable:%s, DataSizePush:%zu] to PlayerUniqueId[%llu](%s:%u) %s."),
 								*ThreadName,
 								TsRepRPCDataPair.Reliability != ETsRPCReliability::Unreliable ? TEXT("True") : TEXT("False"),
 								DataSizePush,
@@ -9439,7 +9439,7 @@ void FTsRepRunnable::ServerTickSendingData()
 					// resent packet and flooded the log (hundreds of MB). Counts are in STAT
 					// NumPendingResentDividedPacketData; re-enable with -logTsRepThread=Verbose.
 					UE_LOG(LogTsRepThread, Verbose,
-						TEXT("[Reliability][Server][Divided] >>> RESENDING DividedPacketID=%d to Player=%llu | CachedDataSize=%llu SentBytes=%d RetryCount=%d"),
+						TEXT("[Reliability][Server][Divided] >>> RESENDING DividedPacketID=%d to Player=%llu | CachedDataSize=%zu SentBytes=%d RetryCount=%d"),
 						PendingMissingDividedPacketID, PlayerId,
 						OutRawDataSize, ResentDataSize, OutRetryCount + 1);
 					++DividedResentThisDrain;
@@ -9637,7 +9637,7 @@ void FTsRepRunnable::ServerTickSendingData()
 					// time anyway, so skip the push/serialize/queue work.
 					if (FTsRep::Cache().bIsNetProfileEnabled && FTsRep::Cache().bBandwidthRecordsStreamEnabled)
 					{
-						PushCommonPendingDataWith6Params(D_BandwidthData, EServerRawDataType::DataType_MissingPacketID, static_cast<SIZE_T>(0), static_cast<OBJECT_UNIQUE_TYPE>(0), PlayerId, FString::Printf(TEXT("PacketID:%u, Size:%u"), PendingMissingPacketID, OutRawDataSize), FString::Printf(TEXT("%s, %s"), *ThreadName, *UEnum::GetValueAsString(RawDataType)), ERepFun_Profile);
+						PushCommonPendingDataWith6Params(D_BandwidthData, EServerRawDataType::DataType_MissingPacketID, static_cast<SIZE_T>(0), static_cast<OBJECT_UNIQUE_TYPE>(0), PlayerId, FString::Printf(TEXT("PacketID:%u, Size:%zu"), PendingMissingPacketID, OutRawDataSize), FString::Printf(TEXT("%s, %s"), *ThreadName, *UEnum::GetValueAsString(RawDataType)), ERepFun_Profile);
 					}
 					STAT_ADDITION(NumPendingResentRawData, 1);
 					++ResendStats.ResentPacketCount;
@@ -9652,7 +9652,7 @@ void FTsRepRunnable::ServerTickSendingData()
 					// Per-packet: downgraded Warning -> Verbose (floods under heavy loss; count is in
 					// STAT NumPendingResentRawData). Re-enable with -logTsRepThread=Verbose.
 					UE_LOG(LogTsRepThread, Verbose,
-						TEXT("[Reliability][Server] >>> RESENDING PacketID=%d to Player=%llu | Type=%s DataSize=%llu RetryCount=%d/%d Priority=%d"),
+						TEXT("[Reliability][Server] >>> RESENDING PacketID=%d to Player=%llu | Type=%s DataSize=%zu RetryCount=%d/%d Priority=%d"),
 						PendingMissingPacketID, PlayerId,
 						*UEnum::GetValueAsString(RawDataType),
 						OutRawDataSize, OutRetryCount + 1, GRawDataMissingRetryCountLimitation,
@@ -9860,7 +9860,7 @@ void FTsRepRunnable::ServerTickSendingData()
 				// holds the ghost entry (Add/Remove async commands reordered/delayed under load) is
 				// still pushing into Main's PendingToSentDataList. Verbose only — this path is normal,
 				// just expensive, so we heal it once (below) instead of logging per packet.
-				UE_LOG(LogTsRepThread, Verbose, TEXT("%s Found no Client socket[%llu] on the Server (post-disconnect). Discarding %llu Bytes Data."),
+				UE_LOG(LogTsRepThread, Verbose, TEXT("%s Found no Client socket[%llu] on the Server (post-disconnect). Discarding %zu Bytes Data."),
 					*ThreadName, ToPlayerId, PendingData->DataSize);
 
 				// Self-heal the per-thread desync: re-broadcast the same idempotent Destroy that
@@ -9913,7 +9913,7 @@ void FTsRepRunnable::ServerTickSendingData()
 				}
 				if (bLogThis)
 				{
-					UE_LOG(LogTsRepThread, Error, TEXT("%s Found no Client socket[%llu] on the Server. Failed to broadcast %llu Bytes Data, will discard this Data."),
+					UE_LOG(LogTsRepThread, Error, TEXT("%s Found no Client socket[%llu] on the Server. Failed to broadcast %zu Bytes Data, will discard this Data."),
 						*ThreadName, ToPlayerId, PendingData->DataSize);
 				}
 			}
@@ -10092,7 +10092,7 @@ void FTsRepRunnable::ServerTickSendingData()
 					// source (275k+ lines / 14min under heavy loss -- one line per resent packet
 					// in the send-merge loop). Re-enable with -logTsRepThread=Verbose.
 					UE_LOG(LogTsRepThread, Verbose,
-						TEXT("[Reliability][Server][Resend] Sending resend packet with ORIGINAL PacketID=%d (not generating new ID) for Player=%llu | Type=%s DataSize=%llu RetryCount=%d DividedCarrier=%s"),
+						TEXT("[Reliability][Server][Resend] Sending resend packet with ORIGINAL PacketID=%d (not generating new ID) for Player=%llu | Type=%s DataSize=%zu RetryCount=%d DividedCarrier=%s"),
 						BunchPacketId, ToPlayerUniqueId, *UEnum::GetValueAsString(PendingData->RawDataType), PendingData->DataSize, PendingData->RetryCount,
 						bIsFullPacket ? TEXT("NO") : TEXT("YES"));
 				}
@@ -10149,7 +10149,7 @@ void FTsRepRunnable::ServerTickSendingData()
 					}
 					if (LOG_DEBUG_ENABLE_WITH_UNIQUE_PLAYER_ID(ToPlayerUniqueId))
 					{
-						UE_LOG(LogTsRepThread, Log, TEXT("%s Pending to Send BunchPacketId[%d] RawDataType[%s] DataSize[%llu]"),
+						UE_LOG(LogTsRepThread, Log, TEXT("%s Pending to Send BunchPacketId[%d] RawDataType[%s] DataSize[%zu]"),
 							*ThreadName, BunchPacketId, *UEnum::GetValueAsString(PendingData->RawDataType), PendingData->DataSize)
 					}
 				}
@@ -10163,7 +10163,7 @@ void FTsRepRunnable::ServerTickSendingData()
 				// to be constructed here was never referenced at all.
 				if (LOG_DEBUG_ENABLE_WITH_UNIQUE_PLAYER_ID(ToPlayerUniqueId))
 				{
-					DebugStr.Append(FString::Printf(TEXT("\n    -- Index[%d], RawPacketID[%d], RawType[%s], DataSize[%llu] "),
+					DebugStr.Append(FString::Printf(TEXT("\n    -- Index[%d], RawPacketID[%d], RawType[%s], DataSize[%zu] "),
 						j, BunchPacketId, *UEnum::GetValueAsString(LastRawDataType),  PendingData->DataSize));
 				}
 				// Debug End
@@ -10220,7 +10220,7 @@ void FTsRepRunnable::ServerTickSendingData()
 				DidSentMsgPlayerList.Add(ToPlayerUniqueId);
 				if (LOG_DEBUG_ENABLE_WITH_UNIQUE_PLAYER_ID(ToPlayerUniqueId) && BunchesSent > 0)
 				{
-					UE_LOG(LogTsRepThread, Log, TEXT("%s [ -- Step.3 -- ] Sent[%d] bunches (DataSize: %llu) to Player[%llu].%s"),
+					UE_LOG(LogTsRepThread, Log, TEXT("%s [ -- Step.3 -- ] Sent[%d] bunches (DataSize: %zu) to Player[%llu].%s"),
 						*ThreadName, BunchesSent, MergeWriter.GetDataSize(), ToPlayerUniqueId, *DebugStr);
 				}
 				DebugStr.Empty();
@@ -10791,7 +10791,7 @@ SIZE_T FTsRepRunnable::PushObjData(const void* Data, const SIZE_T DataSizeBytes,
 		(GObjSpecificDataSendTraceNetGUIDFilter <= 0 || static_cast<int32>(InGUID.ObjectId) == GObjSpecificDataSendTraceNetGUIDFilter))
 	{
 		UE_LOG(LogTsRepThread, Warning,
-			TEXT("[ObjSpecificData][SendTrace] %s pending to Player[%llu] NetGUID[%llu] Outer[%llu] Owner[%llu] AlwaysRelevant[%s] HasRelevancyToPlayer[%s] NeedAck[%s] Size[%d] Obj[%s] DSPort[%d]."),
+			TEXT("[ObjSpecificData][SendTrace] %s pending to Player[%llu] NetGUID[%llu] Outer[%llu] Owner[%llu] AlwaysRelevant[%s] HasRelevancyToPlayer[%s] NeedAck[%s] Size[%zu] Obj[%s] DSPort[%d]."),
 			*ThreadName,
 			InPlayerUniqueId,
 			InGUID.ObjectId,
@@ -10800,7 +10800,7 @@ SIZE_T FTsRepRunnable::PushObjData(const void* Data, const SIZE_T DataSizeBytes,
 			ObjPairData.bAlwaysRelevant ? TEXT("true") : TEXT("false"),
 			ObjPairData.PlayersHasRelevancy.Contains(InPlayerUniqueId) ? TEXT("true") : TEXT("false"),
 			bInNeedAck ? TEXT("true") : TEXT("false"),
-			static_cast<int32>(DataSizeBytes),
+			DataSizeBytes,
 			*ObjPairData.ObjName,
 			InDSPort);
 	}
@@ -10825,7 +10825,7 @@ SIZE_T FTsRepRunnable::PushObjData(const void* Data, const SIZE_T DataSizeBytes,
 
 	if (LOG_DEBUG_ENABLE_WITH_UNIQUE_PLAYER_ID(InPlayerUniqueId))
 	{
-		UE_LOG(LogTsRepThread, Log, TEXT("%s [ -- Step.2 -- ] - [PushObjData] pending to Player[%llu] Send Data(Size:%d, NetGUID[%llu], %s) from DSPort[%d]."),
+		UE_LOG(LogTsRepThread, Log, TEXT("%s [ -- Step.2 -- ] - [PushObjData] pending to Player[%llu] Send Data(Size:%zu, NetGUID[%llu], %s) from DSPort[%d]."),
 		   *ThreadName,
 		   InPlayerUniqueId,
 		   DataSizeBytes,
@@ -10892,11 +10892,11 @@ SIZE_T FTsRepRunnable::PushRawData(const void* Data, const SIZE_T DataSizeBytes,
 		InRawDataType != EServerRawDataType::DataType_ObjSpecify1B &&
 		InRawDataType != EServerRawDataType::DataType_ObjSpecify1B_Reliable &&
 		InRawDataType != EServerRawDataType::DataType_ObjSpecify2B &&
-		InRawDataType != EServerRawDataType::DataType_ObjSpecify2B_Reliable, TEXT("%d"), InRawDataType)
+		InRawDataType != EServerRawDataType::DataType_ObjSpecify2B_Reliable, TEXT("%d"), static_cast<int32>(InRawDataType))
 
 	if (LOG_DEBUG_ENABLE_WITH_UNIQUE_PLAYER_ID(InPlayerUniqueId))
 	{
-		UE_LOG(LogTsRepThread, Log, TEXT("%s [ -- Step.2 -- ] - [PushRawData] pending to Player[%llu] Send Data(Size:%llu)."),
+		UE_LOG(LogTsRepThread, Log, TEXT("%s [ -- Step.2 -- ] - [PushRawData] pending to Player[%llu] Send Data(Size:%zu)."),
 			*ThreadName,
 		   InPlayerUniqueId,
 		   DataSizeBytes);
@@ -12372,7 +12372,7 @@ void FTsRepRunnable::PrintPropertyByName(const FString& InPropertyName, TArray<u
 		if (FString PropertyValue = TsRepArchive->GetPropertyValueByName(InPropertyName);
 			!PropertyValue.IsEmpty())
 		{
-			EnsureMsgf(FObjGUIDCacheData::Get().Contains(Itr.Key), TEXT("ObjUniqueId[%llu] %s:%s"), Itr.Key, *InPropertyName, *TsRepArchive->ToString());
+			EnsureMsgf(FObjGUIDCacheData::Get().Contains(Itr.Key), TEXT("ObjUniqueId[%u] %s:%s"), Itr.Key, *InPropertyName, *TsRepArchive->ToString());
 			if (FObjGUIDCacheData::Get().Contains(Itr.Key))
 			{
 				auto& ObjectInfo = FObjGUIDCacheData::Get()[Itr.Key];

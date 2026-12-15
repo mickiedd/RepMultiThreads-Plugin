@@ -1273,7 +1273,7 @@ SIZE_T FTsRepDividedPacketData::GetFullPacketData(FTsRepWriter& OutWriter)
         OutWriter.CopyFrom(Item.Data, Item.DataSize);
 		if (GIsObjSpecifyBufferDebugEnabled)
 		{
-			UE_LOG(LogTsRepThread, Warning, TEXT("[Divided-Packet] Copying [%d] Size [%d/%d]."), SortedKeys[i], Item.DataSize, OutWriter.GetDataSize());
+			UE_LOG(LogTsRepThread, Warning, TEXT("[Divided-Packet] Copying [%d] Size [%zu/%zu]."), SortedKeys[i], Item.DataSize, OutWriter.GetDataSize());
 		}
     }
 
@@ -1329,7 +1329,7 @@ bool FTsRepDividedPacketManager::Add(
 		InFullPacketCRC16,
 		bInHasCRC))
 	{
-		UE_LOG(LogTsRepThread, Warning, TEXT("%s Failed to Add DividedPacketID[%d] Position[%d/%d] Size[%d]"), ANSI_TO_TCHAR(__FUNCTION__), InDividedPacketID, InPosition, InCount, InDataSize);
+		UE_LOG(LogTsRepThread, Warning, TEXT("%s Failed to Add DividedPacketID[%d] Position[%d/%d] Size[%zu]"), ANSI_TO_TCHAR(__FUNCTION__), InDividedPacketID, InPosition, InCount, InDataSize);
 		return false;
 	}
 	return true;
@@ -4679,7 +4679,7 @@ int32 FTsRepInstance::SendDividedPacketToClient(
 		if (GIsObjSpecifyBufferDebugEnabled)
 		{
 			FString IPAndPort = FTsRepUtils::GetIPAndPortFromUniqueNumber(InPlayerUniqueId);
-			UE_LOG(LogTsRepThread, Log, TEXT("%s Sent Divided-Packet: [%u] Position: [%d/%d] Size: [%d] to Client: [%llu](%s).%s"), ANSI_TO_TCHAR(__FUNCTION__),
+			UE_LOG(LogTsRepThread, Log, TEXT("%s Sent Divided-Packet: [%u] Position: [%d/%d] Size: [%zu] to Client: [%llu](%s).%s"), ANSI_TO_TCHAR(__FUNCTION__),
 				InDividedPacketsID,
 				Position,
 				DividedPacketsCount,
@@ -5197,7 +5197,7 @@ void FTsRepRPC::DoTsRepExec(UObject* Obj, const UFunction* InRPCFoundFunction, u
 
 		{
 			SCOPE_CYCLE_COUNTER(STAT_TsRep_RPC_Push);
-			if (EnsureAlwaysMsgf(OwnerPlayerUniqueId > 0, TEXT("%s(%s) have no valid Owner(OwnerPlayerUniqueId == %d) while pending to send ClientRPC to %s."),
+			if (EnsureAlwaysMsgf(OwnerPlayerUniqueId > 0, TEXT("%s(%s) have no valid Owner(OwnerPlayerUniqueId == %llu) while pending to send ClientRPC to %s."),
 				*InRPCFoundFunction->GetName(),
 				InActor ? *InActor->GetName() : TEXT("NAN"),
 				OwnerPlayerUniqueId, InActor ? *InActor->GetName() : TEXT("NAN")))

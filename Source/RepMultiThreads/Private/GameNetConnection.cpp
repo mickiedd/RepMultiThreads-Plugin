@@ -269,7 +269,7 @@ void UGameNetConnection::SendLocalPlayerIdToClient()
 	}
 	else
 	{
-		UE_LOG(LogNet, Warning, TEXT("Failed to send LocalPlayerId bootstrap [%llu] to [%s] (sent %d of %d bytes)."),
+		UE_LOG(LogNet, Warning, TEXT("Failed to send LocalPlayerId bootstrap [%llu] to [%s] (sent %d of %zu bytes)."),
 			LocalPlayerId, *GetRemoteAddr()->ToString(true), BytesSent, Writer.GetDataSize());
 	}
 }
