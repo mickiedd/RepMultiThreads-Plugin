@@ -6,6 +6,40 @@ The runtime depends only on Unreal modules, including the engine's bundled `Onli
 
 **Native actor replication runs once per second on the dedicated worker driver.** `UGameNetDriver::ServerReplicateActors` lets the first pass run immediately and schedules subsequent passes on a one-second clock. This affects all stock actor channels using that driver, including initial spawns, relevancy, movement and ordinary lifetime properties. A channel may take up to another native pass to appear. Use the plugin macros for higher-frequency gameplay data. Connection flushing, game-thread property comparison, callback delivery and the replication worker clocks remain independent of this limit. Native RPCs can still send outside the periodic actor scan.
 
+## Latest benchmark with 60 clients
+
+**At 100 active actors, server FPS rose from 33.9 to 326.8.** Per-tick workers cut outbound traffic by 60.9% and RPC p95 latency by 32.1%. The whole server used 26.7% more CPU cycles per second, and mean client FPS fell from 91.1 to 70.9.
+
+Two paired runs compared stock Unreal with eight replication workers on UE 5.8.4 for Windows. One dedicated server and 60 clients ran uncapped on the same machine over loopback. FPS counts game-world ticks with rendering disabled. The worker driver used `tsrep.MaxTsPendingTickRate=0` and kept Unreal’s native actor scan at 1 Hz.
+
+| Active actors | Mode | Server FPS | Mean client FPS | Outbound kB/s | RPC p95 (ms) | Server Mcycles/s |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 20 | Stock | 64.54 | 81.92 | 449.3 | 34.09 | 2,536.8 |
+| 20 | Per tick | **396.16** | 81.26 | 194.6 | 19.28 | 2,681.9 |
+| 100 | Stock | 33.92 | 91.13 | 2,032.6 | 39.28 | 2,559.9 |
+| 100 | Per tick | **326.80** | 70.94 | 795.3 | 26.65 | 3,242.6 |
+| 300 | Stock | 7.11 | 89.67 | 4,275.5 | 97.30 | 2,580.9 |
+| 300 | Per tick | **226.07** | 46.92 | 2,090.9 | 48.15 | 4,543.6 |
+
+Server Mcycles/s counts millions of CPU cycles per second across all server threads. At 300 actors, workers sustained the target of 10 updates per second while stock averaged 7.11. At 20 active actors, both modes kept 40 additional actors idle so every client could send echoes.
+
+Clients verified every final property value and returned **504,000 of 504,000 reliable echoes**. With per-tick workers they observed 99.70% of intermediate property timestamps at 100 actors and 100% at 20 and 300 actors.
+
+<details>
+<summary>Default 100 ms property interval</summary>
+
+The plugin defaults to `tsrep.MaxTsPendingTickRate=0.1`. A separate run with this setting returned all 126,000 reliable echoes. It ran under lighter background load and is excluded from the paired comparison.
+
+| Active actors | Server FPS | Mean client FPS | Outbound kB/s | RPC p95 (ms) | Property p95 (ms) | Server Mcycles/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 | 346.85 | 81.78 | 177.4 | 15.82 | 107.53 | 2,743.6 |
+| 100 | 359.16 | 82.07 | 725.5 | 17.09 | 109.59 | 3,026.8 |
+| 300 | 287.37 | 69.38 | 1,962.9 | 34.56 | 129.00 | 3,889.0 |
+
+</details>
+
+[Full benchmark report](Tests/Results/UE58-Win64-60Clients.md) · [Paired results (CSV)](Tests/Results/UE58-Win64-60Clients.csv) · [Default interval (CSV)](Tests/Results/UE58-Win64-60Clients-default.csv) · [Run the benchmark](#compare-stock-unreal-replication-with-the-plugin)
+
 ## Install
 
 1. Copy `RepMultiThreads.uplugin` and `Source` to `<Project>/Plugins/RepMultiThreads/`. Enable `RepMultiThreads` in the project. The descriptor enables the bundled IP driver dependency.
