@@ -1,0 +1,16 @@
+{
+    "FileVersion": 3,
+    "Version": 2,
+    "VersionName": "2.0",
+    "FriendlyName": "RepMultiThreads",
+    "Description": "Native multithreaded property and RPC replication over IP.",
+    "Category": "Networking",
+    "CreatedBy": "Mickiezhou",
+    "CanContainContent": false,
+    "Modules": [
+        { "Name": "RepMultiThreads", "Type": "Runtime", "LoadingPhase": "Default" }
+    ],
+    "Plugins": [
+        { "Name": "OnlineSubsystemUtils", "Enabled": true }
+    ]
+}
