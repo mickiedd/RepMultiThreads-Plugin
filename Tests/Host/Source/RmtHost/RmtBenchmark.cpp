@@ -1,6 +1,7 @@
 #include "RmtBenchmark.h"
 
 #include "RmtBenchMetrics.h"
+#include "Algo/BinarySearch.h"
 #include "Containers/Ticker.h"
 #include "Engine/Engine.h"
 #include "Engine/NetConnection.h"
@@ -71,26 +72,35 @@ void Configure(UWorld* World, bool bServer)
 {
 	const TCHAR* Cmd = FCommandLine::Get();
 	FParse::Value(Cmd, TEXT("RmtBenchDir="), Dir);
+	int32 Index = 0;
+	FParse::Value(Cmd, TEXT("RmtClientIndex="), Index);
 	// A disconnected client may no longer have a controller. Service stop requests
 	// on the process ticker and keep the server alive until all clients have exited.
-	FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([bServer](float)
+	FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([bServer, Index, ExitTime = 0.0](float) mutable
 	{
 		if (!FPaths::FileExists(Dir / TEXT("stop.flag"))) return true;
 		State = EState::Finished;
 		if (bServer && !FPaths::FileExists(Dir / TEXT("server-stop.flag"))) return true;
+		// Stagger process teardown after the last measurement. Simultaneous
+		// editor shutdown can stall after the log has already closed.
+		if (!bServer)
+		{
+			const double Now = FPlatformTime::Seconds();
+			if (ExitTime == 0.0) ExitTime = Now + 0.125 * Index;
+			if (Now < ExitTime) return true;
+		}
 		FPlatformMisc::RequestExit(false);
 		return false;
 	}), .25f);
 	FParse::Value(Cmd, TEXT("RmtMode="), Mode);
 	bWorkers = Mode != TEXT("Native");
 	FString Input;
-	int32 Seconds = 10, Repeats = 1, Index = 0;
+	int32 Seconds = 10, Repeats = 1;
 	FParse::Value(Cmd, TEXT("RmtBenchHz="), Hz);
 	FParse::Value(Cmd, TEXT("RmtBenchSeconds="), Seconds);
 	FParse::Value(Cmd, TEXT("RmtBenchRepeats="), Repeats);
 	FParse::Value(Cmd, TEXT("RmtBenchSeed="), Seed);
 	FParse::Value(Cmd, TEXT("RmtSetupBatch="), SetupBatch);
-	FParse::Value(Cmd, TEXT("RmtClientIndex="), Index);
 	FParse::Value(Cmd, TEXT("RmtClientCount="), Clients);
 	FParse::Value(Cmd, TEXT("RmtBenchLoads="), Input, false);
 	TArray<FString> Tokens;
@@ -140,7 +150,7 @@ void Configure(UWorld* World, bool bServer)
 	Csv = bServer ? TEXT("server.csv") : FString::Printf(TEXT("client%d.csv"), Index);
 	FString Head = TEXT("mode,phase,actors,hz,updates,events,");
 	Head += bServer ? TEXT("echoes,echo_p50_ms,echo_p95_ms,") + FRmtBenchMetrics::Header()
-		: TEXT("observed,property_p50_ms,property_p95_ms,rpcs,rpc_p50_ms,rpc_p95_ms");
+		: TEXT("observed,property_p50_ms,property_p95_ms,rpcs,rpc_p50_ms,rpc_p95_ms,elapsed_s,frames,fps");
 	Save(Csv, Head + TEXT("\n"));
 	if (bServer) Save(TEXT("ready.flag"), Mode);
 }
@@ -435,10 +445,11 @@ void ServerTick(UWorld* World)
 	}
 	if (Step == Warmup + Steps)
 	{
-		MetricsRow = Metrics.Finish();
+		double BeginSeconds = 0, EndSeconds = 0;
+		MetricsRow = Metrics.Finish(BeginSeconds, EndSeconds);
 		if (MetricsRow.IsEmpty()) { Fail(TEXT("No server timing data")); return; }
 		State = EState::Draining;
-		for (ARmtBenchController* PC : Peers) PC->Drain(Phase);
+		for (ARmtBenchController* PC : Peers) PC->Drain(Phase, BeginSeconds, EndSeconds);
 		return;
 	}
 	++Step;
@@ -449,7 +460,19 @@ void ServerTick(UWorld* World)
 void ARmtBenchController::BeginPlay()
 {
 	Super::BeginPlay();
-	if (!HasAuthority() && IsLocalController()) RmtBench::Configure(GetWorld(), false);
+	if (!HasAuthority() && IsLocalController())
+	{
+		RmtBench::Configure(GetWorld(), false);
+		FWorldDelegates::OnWorldTickEnd.AddUObject(this, &ARmtBenchController::RecordClientFrame);
+	}
+}
+
+void ARmtBenchController::RecordClientFrame(UWorld* Current, ELevelTick, float)
+{
+	if (Current == GetWorld() && RmtBench::State == RmtBench::EState::Measuring)
+	{
+		FrameEnds.Add(FPlatformTime::Seconds());
+	}
 }
 
 void ARmtBenchController::Prepare_Implementation(int32 InPhase, int32 NumActors)
@@ -463,13 +486,25 @@ void ARmtBenchController::Prepare_Implementation(int32 InPhase, int32 NumActors)
 	Count = NumActors;
 	State = EState::Setup;
 	ResetSamples();
+	FrameEnds.Reset((Steps / Hz + 8) * 60);
 	Deadline = FPlatformTime::Seconds() + double(Steps)/Hz + 75;
 }
 
-void ARmtBenchController::Drain_Implementation(int32 InPhase)
+void ARmtBenchController::Drain_Implementation(int32 InPhase, double BeginSeconds, double EndSeconds)
 {
-	if (InPhase != RmtBench::Phase) RmtBench::Fail(TEXT("Drain phase mismatch"));
-	RmtBench::State = RmtBench::EState::Draining;
+	using namespace RmtBench;
+	// All processes use the same host performance counter. The server sends
+	// its exact window after timing stops, so RPC delays cannot shift this sample.
+	if (InPhase != Phase || State != EState::Measuring || FrameEnds.IsEmpty() ||
+		!(FrameEnds[0] < BeginSeconds && BeginSeconds < EndSeconds && EndSeconds <= FPlatformTime::Seconds()))
+	{
+		Fail(TEXT("Invalid client frame window")); return;
+	}
+	const int32 Frames = Algo::LowerBound(FrameEnds, EndSeconds) - Algo::LowerBound(FrameEnds, BeginSeconds);
+	if (Frames <= 0) { Fail(TEXT("No client frames in server window")); return; }
+	const double Elapsed = EndSeconds - BeginSeconds;
+	MetricsRow = FString::Printf(TEXT("%.6f,%d,%.6f"), Elapsed, Frames, Frames / Elapsed);
+	State = EState::Draining;
 }
 
 void ARmtBenchController::Tick(float DeltaSeconds)
@@ -499,7 +534,7 @@ void ARmtBenchController::Tick(float DeltaSeconds)
 		return;
 	}
 	if (Properties.IsEmpty()) { Fail(TEXT("No property notifications")); return; }
-	Save(Csv, Prefix() + Distribution(Properties) + TEXT(",") + Distribution(Events) + TEXT("\n"), true);
+	Save(Csv, Prefix() + Distribution(Properties) + TEXT(",") + Distribution(Events) + TEXT(",") + MetricsRow + TEXT("\n"), true);
 	State = EState::Finished;
 	Completed(Phase);
 }

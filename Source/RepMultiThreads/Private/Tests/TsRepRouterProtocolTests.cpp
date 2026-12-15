@@ -1,5 +1,6 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "HAL/IConsoleManager.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/ScopeExit.h"
 #include "TsRepProtocal.h"
@@ -206,6 +207,136 @@ bool FTsRepRouterProtocolReadinessTest::RunTest(const FString& Parameters)
     Next.DSInstance = ReplacementDS;
     Queues.Add(Next,4);
     TestEqual(TEXT("Queue identity separates sessions, DS ports and process boots"),Queues.Num(),4);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTsRepRouterSendWindowTest,
+    "RepMultiThreads.Router.Protocol.SendWindow",
+    EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FTsRepRouterSendWindowTest::RunTest(const FString&)
+{
+    FTsRepRouterRunnable Router;
+    Router.Init();
+    ON_SCOPE_EXIT { Router.Stop(); Router.DoStop(); };
+    // Send only to this isolated socket. Drive the budget clock directly so
+    // the test never depends on thread scheduling or wall-clock sleeps.
+    Router.RouterReceivingSocket = TsRepSocket::CreateBound(FNetworkProtocolTypes::IPv4, 0, false, 4096, 4096);
+    if (!TestNotNull(TEXT("Loopback socket"), Router.RouterReceivingSocket)) return false;
+    Router.bLord.AtomicSet(true);
+    FTsRepRouterRoute Route = MakeRoute(TEXT("127.0.0.1"));
+    Route.Endpoint.Port = static_cast<uint16>(Router.RouterReceivingSocket->GetPortNo());
+    FLordSideSlaveInfo& Slave = Router.SlaveInfos.Add(Route.DSPort);
+    Slave.Instance = Route.DSInstance;
+    Slave.Routes.Add(Route.PlayerId, Route);
+    Slave.Tick();
+
+    const uint8 Bytes[9] = {};
+    Router.SlaveTick(100.0);
+    const SIZE_T Limit = Router.ClientBytesRemaining;
+    if (!TestTrue(TEXT("Two packets fit in the window"), Limit >= 2 * sizeof(Bytes))) return false;
+    Router.PushMessageToClient(Route, HIGH_PRIORITY, Bytes, sizeof(Bytes));
+    Router.SlaveTick(100.001);
+    Router.PushMessageToClient(Route, LOW_PRIORITY, Bytes, sizeof(Bytes));
+    Router.SlaveTick(100.005);
+    TestEqual(TEXT("Both wakes debit the same global allowance"), Router.ClientBytesRemaining, Limit - 2 * sizeof(Bytes));
+    FClientBandwidthTracker* Tracker = Router.ClientBandwidthTrackers.Find(Route);
+    if (!TestNotNull(TEXT("Peer tracked"), Tracker)) return false;
+    TestEqual(TEXT("Both priorities debit the same peer allowance"), Tracker->BytesSentThisTick, 2 * sizeof(Bytes));
+
+    Router.ClientBytesRemaining = 0;
+    Router.PushMessageToClient(Route, HIGH_PRIORITY, Bytes, sizeof(Bytes));
+    Router.SlaveTick(100.009);
+    TestEqual(TEXT("Early wake cannot restore exhausted global budget"), Router.PendingClientMessageCount.Load(), 1);
+    Router.SlaveTick(100.010);
+    TestEqual(TEXT("Deferred packet drains at 10 ms"), Router.PendingClientMessageCount.Load(), 0);
+    TestEqual(TEXT("Global budget refills once"), Router.ClientBytesRemaining, Limit - sizeof(Bytes));
+    TestEqual(TEXT("Peer budget refills on the same boundary"), Tracker->BytesSentThisTick, sizeof(Bytes));
+    const IConsoleVariable* PeerLimit = IConsoleManager::Get().FindConsoleVariable(TEXT("tsrep.PerClientMaxBytesPerTick"));
+    if (PeerLimit && PeerLimit->GetInt() > 0)
+    {
+        // Exhaust only this peer's allowance, without changing global CVars.
+        Tracker->RecordSent(MAX_int32);
+        Router.PushMessageToClient(Route, HIGH_PRIORITY, Bytes, sizeof(Bytes));
+        Router.SlaveTick(100.019);
+        TestEqual(TEXT("Peer cap defers even with global room"), Router.PendingClientMessageCount.Load(), 1);
+        Router.SlaveTick(100.021);
+        TestEqual(TEXT("Next window releases the peer"), Router.PendingClientMessageCount.Load(), 0);
+    }
+    Router.SlaveTick(300.0);
+    TestEqual(TEXT("Idle windows never bank credit"), Router.ClientBytesRemaining, Limit);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTsRepRouterLocalRelayTest,
+    "RepMultiThreads.Router.Protocol.LocalRelay",
+    EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FTsRepRouterLocalRelayTest::RunTest(const FString&)
+{
+    FTsRepRouterRunnable Router;
+    Router.Init();
+    ON_SCOPE_EXIT { Router.Stop(); Router.DoStop(); };
+    Router.DSPort = 7001;
+    Router.TsRepPort = 7002;
+    Router.LocalSourcePort = 9100;
+    Router.bLord.AtomicSet(true);
+    const FGuid Boot = Router.GetInstanceId();
+    FLordSideSlaveInfo& Slave = Router.SlaveInfos.Add(Router.DSPort);
+    Slave.DSPort = Router.DSPort;
+    Slave.SlavePort = Router.TsRepPort;
+    Slave.SourcePort = Router.LocalSourcePort;
+    Slave.Instance = Slave.LordInstance = Boot;
+    Slave.Tick();
+    TestFalse(TEXT("No implicit registration"), Router.IsLocalSlave(Slave));
+    Router.DSBootRegistry.TryRegister(Router.DSPort, Boot, false);
+    TestFalse(TEXT("A boot alone cannot replace readiness"), Router.IsLocalSlave(Slave));
+    const uint64 Sequence = Router.Registration.BeginRequest();
+    TestTrue(TEXT("Confirmed registration"), Router.AcceptLordEnvelope(Boot, Boot, true, Sequence));
+    TestTrue(TEXT("Local identity confirmed"), Router.IsLocalSlave(Slave));
+    Slave.Instance = TestDS;
+    TestFalse(TEXT("Other process uses the socket"), Router.IsLocalSlave(Slave));
+    Slave.Instance = Boot;
+    Slave.SourcePort++;
+    TestFalse(TEXT("Source-port mismatch disables fast path"), Router.IsLocalSlave(Slave));
+    Slave.SourcePort = Router.LocalSourcePort;
+
+    FTsRepRouterRoute Route = MakeRoute(TEXT("203.0.113.41"));
+    Route.DSInstance = Boot;
+    auto Deliver = [&](const FTsRepRouterRoute& Destination)
+    {
+        FTsRepWriter Body;
+        TsRepRouterProtocol::WriteRoute(Body, Destination);
+        Body << uint8(HIGH_PRIORITY) << uint8(7);
+        FServerSideUniversalData Transfer(RouterTransfer_ClientMessage, Destination.DSPort,
+            FNetworkGUID(), Body.GetData(), Body.GetDataSize());
+        return Router.RelayLocalClientTransfer(Transfer);
+    };
+    TestTrue(TEXT("Local reply reaches normal scheduler"), Deliver(Route));
+    TestEqual(TEXT("One reply charged to client queue"), Router.PendingClientMessageCount.Load(), 1);
+    --Route.EndpointGeneration;
+    --Route.WireSessionId;
+    Deliver(Route);
+    TestEqual(TEXT("Stale generation cannot enqueue"), Router.PendingClientMessageCount.Load(), 1);
+
+    const uint8 Datagram[] = {uint8(RouterMsg_ClientMessage), 4, 6, 8};
+    TestTrue(TEXT("Inbound bytes queued"), Router.QueueLocalClientPacket(Route.Endpoint, Datagram, sizeof(Datagram)));
+    TArray<uint8> Packet;
+    if (!TestTrue(TEXT("One local packet available"), Router.PopLocalClientPacket(Packet))) return false;
+    FTsRepReader_RouterData Reader(Packet.GetData(), Packet.Num());
+    FTsRepEndpointKey From;
+    ERouterMsgType Kind;
+    TestTrue(TEXT("Standard envelope is readable"), Reader.ExtractData(From, Kind));
+    TestTrue(TEXT("Preserves source and boot IDs"), From == Route.Endpoint &&
+        Reader.Instance == Boot && Reader.LordInstance == Boot && Kind == RouterMsg_ClientMessage);
+    TestTrue(TEXT("Preserves every public byte including trailer"),
+        Packet.Num() == int32(RouterEndpointEnvelopeBytes + sizeof(Datagram)) &&
+        FMemory::Memcmp(Packet.GetData() + RouterEndpointEnvelopeBytes, Datagram, sizeof(Datagram)) == 0);
+    TestFalse(TEXT("Only one delivery"), Router.PopLocalClientPacket(Packet));
+    Router.Registration.LastAckSeconds -= 30.0;
+    TestFalse(TEXT("An expired lease disables the relay"), Router.IsLocalSlave(Slave));
+    Router.Stop();
+    TestFalse(TEXT("Shutdown closes admission"), Router.QueueLocalClientPacket(Route.Endpoint, Datagram, sizeof(Datagram)));
     return true;
 }
 

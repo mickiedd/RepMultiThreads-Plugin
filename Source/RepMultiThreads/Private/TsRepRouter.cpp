@@ -14,7 +14,7 @@
 #define ROUTER_THREAD_STACK_SIZE 8 * 1024 * 1024
 
 // Target tick interval for router thread (10ms = 100 ticks per second)
-static constexpr float kRouterTickIntervalSeconds = 0.01f;
+static constexpr double kRouterTickIntervalSeconds = 0.01;
 
 DEFINE_LOG_CATEGORY(LogTsRepRouter);
 
@@ -283,7 +283,7 @@ int32 GSlaveMaxBytesPerTick = 500 * 1024; // 500 KB
 FAutoConsoleVariableRef CVarSlaveMaxBytesPerTick(
 	TEXT("tsrep.SlaveMaxBytesPerTick"),
 	GSlaveMaxBytesPerTick,
-	TEXT("Maximum bytes that can be sent to clients per tick in slave router (default: 500KB).")
+	TEXT("Maximum bytes sent to all clients per 10 ms router window, including early wakes (default: 500KB).")
 );
 
 int32 GClientMaxQueuedMessages = TsRepRouterQueuePolicy::ClientQueueDefaultMaxMessages;
@@ -416,7 +416,7 @@ int32 GPerClientMaxBytesPerTick = 50 * 1024; // Legacy additional tick ceiling; 
 FAutoConsoleVariableRef CVarPerClientMaxBytesPerTick(
 	TEXT("tsrep.PerClientMaxBytesPerTick"),
 	GPerClientMaxBytesPerTick,
-	TEXT("Maximum bytes that can be sent to a single client per router tick (default: 50KB; ~40Mbps ceiling at the 100Hz router rate; <= 0 disables).")
+	TEXT("Maximum bytes sent to a single client per 10 ms router window, including early wakes (default: 50KB; <= 0 disables).")
 );
 
 int32 GSendBufferSizeHighPriority = 1 * 1024;
@@ -582,7 +582,7 @@ uint32 FTsRepRouterRunnable::Run()
 	{
 		if (!bSlaveSocketInitialized.Load())
 		{
-			FPlatformProcess::Sleep(kRouterTickIntervalSeconds);
+			RouterWake->Wait(10);
 			continue;
 		}
 		const double StartTime = FPlatformTime::Seconds();
@@ -624,9 +624,19 @@ uint32 FTsRepRouterRunnable::Run()
 		}
 
 		SCOPE_CYCLE_COUNTER(STAT_TsRepRouter_TickWait)
-		const double CostTime = FPlatformTime::Seconds() - StartTime;
-		const double SleepTime = FMath::Max(kRouterTickIntervalSeconds - CostTime, 0.0);
-		FPlatformProcess::Sleep(SleepTime);
+		const double Now = FPlatformTime::Seconds();
+		double SleepTime = kRouterTickIntervalSeconds - (Now - StartTime);
+		if (PendingClientMessageCount.Load() > 0)
+		{
+			// An early wake must not postpone a backlogged client's next refill.
+			SleepTime = FMath::Min(SleepTime, ClientByteWindowStart + kRouterTickIntervalSeconds - Now);
+		}
+		// Auto-reset coalesces overlapping batches. Socket polling still runs on
+		// the normal timer when Main has no gameplay traffic to submit.
+		if (SleepTime > 0.0)
+			RouterWake->Wait(static_cast<uint32>(FMath::CeilToInt32(SleepTime * 1000.0)));
+		else
+			FPlatformProcess::Sleep(0.0f);
 	}
 	DoStop();
 	return 0;
@@ -696,6 +706,7 @@ void FTsRepRouterRunnable::Stop()
 		bAcceptingMessages = false;
 	}
 	bRunning.AtomicSet(false);
+	RouterWake->Trigger();
 }
 
 bool FTsRepRouterRunnable::Init()
@@ -782,16 +793,20 @@ void FTsRepRouterRunnable::LordInitRouterSocket()
     }
 }
 
-void FTsRepRouterRunnable::SlaveInitRouterSocket(const uint16 InDSPort, const uint16 InTsRepPort)
+void FTsRepRouterRunnable::SlaveInitRouterSocket(const uint16 InDSPort, const uint16 InTsRepPort,
+    FTsRepRunnable* InMainWorker)
 {
 	// Create UDP Socket.
     SlaveSendingSocket = TsRepSocket::CreateBound(FNetworkProtocolTypes::IPv4,0,false,
         TS_REP_MAX_BUFFER_SIZE_CS,TS_REP_MAX_BUFFER_SIZE * 1024);
 	DSPort = InDSPort;
 	TsRepPort = InTsRepPort;
+	MainWorker = InMainWorker;
+	LocalSourcePort = SlaveSendingSocket ? static_cast<uint16>(SlaveSendingSocket->GetPortNo()) : 0;
 	LordRouterAddress = FIPv4Endpoint(FIPv4Address::InternalLoopback, TS_REP_ROUTER_PORT).ToInternetAddr();
 	UniversalTransferWriter.Reserve(kMaxUDPPacketSize);
 	bSlaveSocketInitialized.Store(SlaveSendingSocket != nullptr);
+	RouterWake->Trigger();
     if (IsTsRepAcceptanceRouterEvidenceEnabled())
     {
         UE_LOG(LogTsRepRouter, Display,
@@ -1304,7 +1319,7 @@ void FTsRepRouterRunnable::LordTick()
     int32 PacketsReceived = 0;
     bool bHitTimeBudget = false;
     const double StartTimeSeconds = FPlatformTime::Seconds();
-    const int32 MaxPacketsThisTick = FMath::Max(1, GLordMaxPacketsPerTick);
+    const int32 MaxPacketsThisTick = FMath::Max(1, GLordMaxPacketsPerTick - LocalRelayPackets);
 
     while (PacketsReceived < MaxPacketsThisTick)
     {
@@ -1358,13 +1373,18 @@ void FTsRepRouterRunnable::LordTick()
         // Dispatch is the expensive part of this loop. Check after every datagram so one costly
         // packet cannot hide behind a 64-packet sampling interval.
         if (GLordReceiveDataLoopLimitation > 0.0f &&
-            FPlatformTime::Seconds() - StartTimeSeconds >= GLordReceiveDataLoopLimitation)
+            FPlatformTime::Seconds() - StartTimeSeconds + LocalRelaySeconds >= GLordReceiveDataLoopLimitation)
         {
             bHitTimeBudget = true;
             break;
         }
     }
 
+    if (bWakeMainAfterReceive)
+    {
+        bWakeMainAfterReceive = false;
+        if (MainWorker && bRunning) MainWorker->WakeForNetwork();
+    }
     const double ElapsedSeconds = FPlatformTime::Seconds() - StartTimeSeconds;
     const uint32 ElapsedMicroseconds = static_cast<uint32>(FMath::Clamp<int64>(
         FMath::RoundToInt64(ElapsedSeconds * 1000000.0), 0, MAX_uint32));
@@ -1836,6 +1856,58 @@ void FTsRepRouterRunnable::ProcessClientMessageData(FTsRepReader& CheckTsRepRead
     }
 }
 
+bool FTsRepRouterRunnable::IsLocalSlave(const FLordSideSlaveInfo& Slave) const
+{
+    if (!bLord || !bRunning || !LocalSourcePort || Slave.DSPort != DSPort || Slave.SlavePort != TsRepPort ||
+        Slave.Instance != InstanceId || Slave.LordInstance != InstanceId || Slave.SourcePort != LocalSourcePort)
+        return false;
+    const FGuid* Boot = DSBootRegistry.CurrentBoots.Find(DSPort);
+    if (!Boot || *Boot != InstanceId) return false;
+    FScopeLock Lock(&RegistrationMutex);
+    const double Now = FPlatformTime::Seconds();
+    return Registration.LordInstance == InstanceId && Registration.IsReady(Now) && Slave.IsSlaveAlive(Now);
+}
+
+bool FTsRepRouterRunnable::RelayLocalClientTransfer(const FServerSideUniversalData& Transfer)
+{
+    if (Transfer.TransferType != RouterTransfer_ClientMessage || Transfer.ToDSPort != DSPort ||
+        !Transfer.Data || !Transfer.ClientPeerId.IsValid()) return false;
+    FLordSideSlaveInfo* Slave = SlaveInfos.Find(DSPort);
+    if (!Slave || !IsLocalSlave(*Slave)) return false;
+    // Use the same route replacement, generation, maximum size, priority and
+    // per-peer queue admission rules as a client record received over UDP.
+    FTsRepReader Record(Transfer.Data, Transfer.DataSize, false);
+    Slave->Tick();
+    ProcessClientMessageData(Record, *Slave);
+    return true;
+}
+
+bool FTsRepRouterRunnable::QueueLocalClientPacket(const FTsRepEndpointKey& Endpoint, const void* Data, int32 BytesReceived)
+{
+    // Build the same trusted source envelope as TransferData. Main still checks
+    // both boot IDs, the CRC, source endpoint and client session before dispatch.
+    if (!Data || BytesReceived <= 0 || BytesReceived > int32(TsRepRouterProtocol::MaxPublicDatagram)) return false;
+    FTsRepWriter_RouterData Header(Endpoint, InstanceId, InstanceId);
+    if (Header.HasOverflowed() || Header.GetDataSize() != RouterEndpointEnvelopeBytes) return false;
+    FScopeLock Lock(&LocalClientMutex);
+    if (!bRunning || LocalClientPackets.Num() >= MaxLocalClientPackets) return false;
+    TArray<uint8>& Packet = LocalClientPackets.EmplaceLast();
+    Packet.Reserve(static_cast<int32>(RouterEndpointEnvelopeBytes) + BytesReceived);
+    Packet.Append(Header.GetBuffer(), static_cast<int32>(Header.GetDataSize()));
+    Packet.Append(static_cast<const uint8*>(Data), BytesReceived);
+    bWakeMainAfterReceive = true;
+    return true;
+}
+
+bool FTsRepRouterRunnable::PopLocalClientPacket(TArray<uint8>& OutPacket)
+{
+    FScopeLock Lock(&LocalClientMutex);
+    if (!bRunning || LocalClientPackets.IsEmpty()) return false;
+    OutPacket = MoveTemp(LocalClientPackets.First());
+    LocalClientPackets.PopFirst();
+    return true;
+}
+
 void FTsRepRouterRunnable::ProcessClientMessage(
     const uint16 OutDSPort,
     const FTsRepEndpointKey& Endpoint,
@@ -1854,7 +1926,19 @@ void FTsRepRouterRunnable::ProcessClientMessage(
     {
         SCOPE_CYCLE_COUNTER(STAT_TsRepRouter_LordTick_ClientMsg_Transfer)
         SCOPE_CYCLE_COUNTER(STAT_TsRepRouter_LordTick_ClientMsg_Transfer_TransferData)
-        TargetSlave->TransferData(RouterReceivingSocket, Endpoint, Data, BytesReceived);
+        if (MainWorker && IsLocalSlave(*TargetSlave))
+        {
+            // A full inbox drops just as a saturated UDP receive buffer would.
+            // Falling back here could let a newer datagram overtake the FIFO.
+            if (!QueueLocalClientPacket(Endpoint, Data, BytesReceived))
+            {
+                INC_DWORD_STAT(STAT_TsRepRouter_ForwardSendFailures);
+            }
+        }
+        else
+        {
+            TargetSlave->TransferData(RouterReceivingSocket, Endpoint, Data, BytesReceived);
+        }
     }
     else
     {
@@ -1919,10 +2003,18 @@ void FTsRepRouterRunnable::LordHeartbeatTick()
 	}
 }
 
-void FTsRepRouterRunnable::SlaveTick()
+void FTsRepRouterRunnable::SlaveTick(const double WindowTimeSeconds)
 {
     SCOPE_CYCLE_COUNTER(STAT_TsRepRouter_SlaveTick)
-	++ClientSendTickId;
+	// All priority passes and early wakes consume the same global and peer
+	// allowances. A stall earns one fresh window, with no accumulated credit.
+	if (ClientSendTickId == 0 || WindowTimeSeconds < ClientByteWindowStart ||
+		WindowTimeSeconds >= ClientByteWindowStart + kRouterTickIntervalSeconds)
+	{
+		ClientByteWindowStart = WindowTimeSeconds;
+		ClientBytesRemaining = static_cast<SIZE_T>(FMath::Max(GSlaveMaxBytesPerTick, 0));
+		++ClientSendTickId;
+	}
 
     // Keep these calls outside SET_DWORD_STAT: stats macros compile out in Shipping and must not own
     // the FIFO-drain side effect. Each physical FIFO gets its own cap so low priority still advances
@@ -1963,7 +2055,7 @@ void FTsRepRouterRunnable::SlaveTick()
 
 	// High and low priority share one global byte/work allowance. Reserve a small slice for low
 	// priority only when it has backlog; unused high-priority capacity remains available to low.
-	SIZE_T GlobalBytesRemaining = static_cast<SIZE_T>(FMath::Max(GSlaveMaxBytesPerTick, 0));
+	SIZE_T& GlobalBytesRemaining = ClientBytesRemaining;
 	int32 WorkItemsRemaining = FMath::Max(GClientSendWorkLimit, 1);
 	const int32 InitialWorkItems = WorkItemsRemaining;
 	const bool bHasLowPriorityBacklog = !ActiveLowPriorityClients.IsEmpty();
@@ -2408,6 +2500,8 @@ void FTsRepRouterRunnable::ProcessLordPortRegistration()
 void FTsRepRouterRunnable::ProcessUniversalDataTransfers()
 {
 	SCOPE_CYCLE_COUNTER(STAT_TsRepRouter_UniversalDrain)
+    LocalRelayPackets = 0;
+    LocalRelaySeconds = 0.0;
     FGuid TargetLord;
     {
         FScopeLock Lock(&RegistrationMutex);
@@ -2492,6 +2586,30 @@ void FTsRepRouterRunnable::ProcessUniversalDataTransfers()
 		}
 		SCOPE_CYCLE_COUNTER(STAT_TsRepRouter_SlaveTick3)
         if (ExpireClientTransfer(FirstPendingData)) continue;
+
+        // A local record consumes both the universal transfer budget and a Lord
+        // receive slot. Leave at least half of the Lord budget for public input.
+        // Explicit batch mode retains the existing all-or-nothing UDP framing.
+        if (!bBatchEnabledForDrain && TargetLord == InstanceId && bLord &&
+            FirstPendingData->TransferType == RouterTransfer_ClientMessage && GLordMaxPacketsPerTick > 1)
+        {
+            if (LocalRelayPackets >= GLordMaxPacketsPerTick / 2 ||
+                (GLordReceiveDataLoopLimitation > 0 && LocalRelaySeconds >= GLordReceiveDataLoopLimitation * 0.5))
+            {
+                DeferUniversalTransfer(FirstPendingData);
+                break;
+            }
+            const double RelayStart = FPlatformTime::Seconds();
+            if (RelayLocalClientTransfer(*FirstPendingData))
+            {
+                ++LocalRelayPackets;
+                ++PacketsProcessed;
+                ++MessagesProcessed;
+                ReleaseUniversalTransfers(&FirstPendingData, 1);
+                LocalRelaySeconds += FPlatformTime::Seconds() - RelayStart;
+                continue;
+            }
+        }
 
 		DatagramMessages.Reset();
 		DatagramMessages.Add(FirstPendingData);
@@ -2761,6 +2879,10 @@ void FTsRepRouterRunnable::DoStop()
 	}
 
 	bSlaveSocketInitialized.Store(false);
+	{
+		FScopeLock Lock(&LocalClientMutex);
+		LocalClientPackets.Empty();
+	}
 	// Cleanup sockets using subsystem
 	const auto SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
 
@@ -2797,6 +2919,9 @@ void FTsRepRouterRunnable::DoStop()
 	ActiveHighPriorityClients.Empty();
 	ActiveLowPriorityClients.Empty();
 	ClientBandwidthTrackers.Empty();
+	ClientSendTickId = 0;
+	ClientByteWindowStart = 0.0;
+	ClientBytesRemaining = 0;
 
 	// Cleanup slave information
 	for (auto& [Port, SlaveInfo] : SlaveInfos)

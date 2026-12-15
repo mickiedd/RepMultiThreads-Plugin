@@ -175,6 +175,25 @@ bool FTsRepRunnable::Init()
 	return true;
 }
 
+bool FTsRepRunnable::HasPendingRPCs() const
+{
+	return PendingObjClientRPCDataList.Num() || PendingClientRPCDataList.Num() ||
+		PendingObjNetMulticastRPCDataList.Num() || PendingObjSimulatedNetMulticastRPCDataList.Num();
+}
+
+void FTsRepRunnable::PublishServerRPCs()
+{
+	check(IsInGameThread());
+	auto& Workers = FTsRep::Thread();
+	if (Workers.Num() <= 1) return;
+	FTsRepRunnable* RPCs = Workers.Get(ERepFun_RPCs);
+	if (RPCs && RPCs->HasPendingRPCs())
+	{
+		RPCs->bRPCsPublished.Store(true);
+		RPCs->WorkerWake->Trigger();
+	}
+}
+
 void FTsRepRunnable::PublishServerFrame(uint64 Frame)
 {
 	check(IsInGameThread());
@@ -189,9 +208,7 @@ void FTsRepRunnable::PublishServerFrame(uint64 Frame)
 		// socket polling still run on a bounded timer when no input arrives.
 		if (FTsRepRunnable* Worker = Workers.Get(Type))
 		{
-			if (Worker->PendingRawDataList.Num() || Worker->PendingObjClientRPCDataList.Num() ||
-				Worker->PendingClientRPCDataList.Num() || Worker->PendingObjNetMulticastRPCDataList.Num() ||
-				Worker->PendingObjSimulatedNetMulticastRPCDataList.Num() || Worker->PendingTsRepArchiveList.Num() ||
+			if (Worker->PendingRawDataList.Num() || Worker->HasPendingRPCs() || Worker->PendingTsRepArchiveList.Num() ||
 				Worker->PendingToResendObjectPropertiesList.Num() || Worker->PendingToResendObjectsPropertiesList.Num())
 			{
 				Worker->WorkerWake->Trigger();
@@ -238,7 +255,12 @@ uint32 FTsRepRunnable::Run()
 		// rather than a fixed millisecond count (see TickReliabilityCostProfile).
 		const double TickPeriod = 1.0 / NetServerMaxTickRate;
 		TickReliabilityCostProfile(CostTime * 1000.0, TickPeriod * 1000.0);
-		double SleepTime = FMath::Clamp(TickPeriod - CostTime, 0.0, FMath::Max(0.0, static_cast<double>(GMaxTsRepTickRate)));
+		// Producers have no socket to poll. Published frames wake them on
+		// input, so only idle maintenance needs the server-frame timer.
+		const bool bProducer = IsRunningDedicatedServer() && !IsTriggerEnabled(ERepFun_Connections);
+		const double MaxSleep = bProducer ? FMath::Min(TickPeriod, 0.033)
+			: FMath::Max(0.0, static_cast<double>(GMaxTsRepTickRate));
+		double SleepTime = FMath::Clamp(TickPeriod - CostTime, 0.0, MaxSleep);
 
 		SCOPE_CYCLE_COUNTER(STAT_TsRepThread_Tick_Wait)
 
@@ -253,7 +275,10 @@ uint32 FTsRepRunnable::Run()
 			}
 		}
 		const int32 WaitMs = HasQueuedClientSends() ? 1 : FMath::Max(1, FMath::CeilToInt32(SleepTime * 1000.0));
-		WorkerWake->Wait(static_cast<uint32>(WaitMs));
+		if (IsRunningDedicatedServer() || !WaitForClientRead(static_cast<uint32>(WaitMs)))
+		{
+			WorkerWake->Wait(static_cast<uint32>(WaitMs));
+		}
 	}
 	DoStop();
 	return 0;
@@ -290,8 +315,13 @@ void FTsRepRunnable::Tick(const float DeltaTimeSeconds)
 	const double TimeSecondsDelta = StartTimeSeconds - CachedLastTickTimeSeconds;
 	const uint64 PublishedFrame = FTsRep::Cache().GFrameCounter.Load();
 	const bool bShouldForceTickNow = TimeSecondsDelta >= GMaxTsRepTickMinimalRate;
-	bool bShouldTickPending = TimeSecondsDelta >= GMaxTsPendingTickRate &&
-		(PublishedFrame != CachedFrameCounter || bShouldForceTickNow);
+	// On the dedicated RPC worker a published batch may run while the
+	// game thread compares properties. Leave the combined worker alone.
+	const bool bPublishedRPC = IsRunningDedicatedServer() &&
+		IsTriggerEnabled(ERepFun_RPCs) && !IsTriggerEnabled(ERepFun_Connections) &&
+		(bRPCsPublished.Exchange(false) || PublishedFrame != CachedFrameCounter) && HasPendingRPCs();
+	bool bShouldTickPending = bPublishedRPC || (TimeSecondsDelta >= GMaxTsPendingTickRate &&
+		(PublishedFrame != CachedFrameCounter || bShouldForceTickNow));
 	if (bShouldTickPending)
 	{
 		CachedFrameCounter = PublishedFrame;
@@ -323,7 +353,15 @@ void FTsRepRunnable::Tick(const float DeltaTimeSeconds)
 		// handle message From Client, very important.
 		ServerTickCommonPendingData(); // This Data may from other Thread.
 		ServerTickReceivedMessage();
-		ServerTickClientSockets();
+		// Multiple producer and receive notifications can arrive within a
+		// millisecond. Connection maintenance does not need one sweep per packet.
+		if (StartTimeSeconds >= NextSocketMaintenance)
+		{
+			ServerTickClientSockets();
+			// This sweep only removes dead/orphaned connections and
+			// samples diagnostics. Socket receive still runs every wake.
+			NextSocketMaintenance = StartTimeSeconds + 0.1;
+		}
 
 		SCOPE_CYCLE_COUNTER(STAT_TsRepThread_Tick2);
 

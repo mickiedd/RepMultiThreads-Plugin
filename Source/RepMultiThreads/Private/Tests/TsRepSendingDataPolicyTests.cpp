@@ -8,6 +8,42 @@
 #include "TsRepProtocal.h"
 #include "TsRepRouterQueuePolicy.h"
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTsRepPendingBatchTest,
+	"RepMultiThreads.SendingDataPolicy.BatchAdmission",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+
+bool FTsRepPendingBatchTest::RunTest(const FString&)
+{
+	using namespace TsRepClientFlowControl;
+	TBoundedFairQueue<int32> Queue;
+	FQueueLimits Limits;
+	Limits.PeerBytes = 6;
+	Limits.TotalItems = 3;
+	int32 Made = 0;
+	auto Make = [&](size_t Index) { ++Made; return new int32(int32(Index) + 1); };
+	auto Bytes = [](size_t) { return 3; };
+	TestEqual(TEXT("Admit prefix within peer byte limit"),
+		Queue.TryPushBatch(11, 5, 2.0, Limits, Bytes, Make), size_t(2));
+	TestEqual(TEXT("Apply total item limit across peers"),
+		Queue.TryPushBatch(22, 4, 2.1, Limits, Bytes, Make), size_t(1));
+	TestEqual(TEXT("Only admitted items allocated"), Made, 3);
+	decltype(Queue)::FDelivery Entries[3];
+	const size_t Num = Queue.PopBatch(Entries, 3, 9);
+	TestEqual(TEXT("All admitted messages drained"), Num, size_t(3));
+	const int32 Expected[] = {1, 1, 2};
+	const double Added[] = {2.0, 2.1, 2.0};
+	for (size_t I = 0; I < Num; ++I)
+	{
+		TestEqual(TEXT("FIFO with peer rotation"), *Entries[I].Data, Expected[I]);
+		TestEqual(TEXT("Batch expiry time retained"), Entries[I].Added, Added[I]);
+		delete Entries[I].Data;
+	}
+	Queue.Close();
+	TestEqual(TEXT("No admission during shutdown"), Queue.TryPushBatch(11, 2, 2.2, Limits, Bytes, Make), size_t(0));
+	TestEqual(TEXT("No post-close allocations"), Made, 3);
+	return true;
+}
+
 extern int32 GCachedRawDataMaxSize;
 extern float GCachedRawDataCleanupIntervalSeconds;
 extern float GServerSideDataOverdueTimeSeconds;

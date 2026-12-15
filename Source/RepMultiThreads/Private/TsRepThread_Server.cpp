@@ -2902,31 +2902,40 @@ void FTsRepRunnable::ServerTickReceivedMessage()
 	int32 BytesReceived = 0;
 	const TSharedRef<FInternetAddr> SenderAddress = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->CreateInternetAddr();
 	uint32 PendingDataSize = 0;
-	while (ServerReceivedSocket->HasPendingData(PendingDataSize))
+	FTsRepRouterRunnable* Router = FTsRepRouter::GetPublishedRouter();
+	// Keep socket control traffic moving during local bursts. Check it after
+	// each group of 32 local frames, then finish the normal UDP drain.
+	int32 LocalBudget = 512;
+	int32 LocalRun = 0;
+	while (true)
 	{
 		SCOPE_CYCLE_COUNTER(STAT_TsRepThread_ServerTickReceivedMessage1)
 		TArray<uint8> ReceivedPacketData;
-		ReceivedPacketData.SetNumUninitialized(FMath::Min(PendingDataSize, kMaxUDPPacketSize));
-		if (!ServerReceivedSocket->RecvFrom(ReceivedPacketData.GetData(), ReceivedPacketData.Num(), BytesReceived, *SenderAddress))
+		const bool bCheckSocket = LocalRun >= 32 && ServerReceivedSocket->HasPendingData(PendingDataSize);
+		if (!bCheckSocket && LocalBudget > 0 && Router && Router->PopLocalClientPacket(ReceivedPacketData))
 		{
-			break;
+			BytesReceived = ReceivedPacketData.Num();
+			--LocalBudget;
+			LocalRun = (LocalRun % 32) + 1;
 		}
-		if (BytesReceived == 0)
+		else
 		{
-			continue;
+			if (!bCheckSocket && !ServerReceivedSocket->HasPendingData(PendingDataSize)) break;
+			LocalRun = 0;
+			ReceivedPacketData.SetNumUninitialized(FMath::Min(PendingDataSize, kMaxUDPPacketSize));
+			if (!ServerReceivedSocket->RecvFrom(ReceivedPacketData.GetData(), ReceivedPacketData.Num(), BytesReceived, *SenderAddress)) break;
+			if (BytesReceived == 0) continue;
+			// Only the private in-process queue can supply a trusted source envelope.
+			FTsRepEndpointKey RouterSource;
+			if (!FTsRepEndpointKey::FromInternetAddr(*SenderAddress,RouterSource,true) ||
+				!TsRepWireCompat::IsAllowedSlaveSource(RouterSource) || RouterSource.Port!=TS_REP_ROUTER_PORT) continue;
 		}
-		STAT_ADDITION_G(NumBytesReceived, BytesReceived);
+		STAT_ADDITION(NumBytesReceived, BytesReceived);
 		// Client-side: Extract and store watermark from the first byte if present
 		uint8* ActualData = static_cast<uint8*>(ReceivedPacketData.GetData());
 		int32 ActualCount = BytesReceived;
 
-        // The DS socket is process-local, but verify the actual sender as well as negotiated
-        // capabilities and this DS boot. A public packet can never supply its own source metadata.
-        FTsRepEndpointKey RouterSource;
-        if (!FTsRepEndpointKey::FromInternetAddr(*SenderAddress,RouterSource,true) ||
-            !TsRepWireCompat::IsAllowedSlaveSource(RouterSource) || RouterSource.Port!=TS_REP_ROUTER_PORT) continue;
         {
-            auto* Router=FTsRepRouter::GetTsRouterThread();
             FTsRepEndpointKey SourceEndpoint;
             ERouterMsgType RouterMsgType;
             FTsRepReader_RouterData TsRepReader(ActualData,ActualCount);
@@ -6025,8 +6034,13 @@ void FTsRepRunnable::ServerTickPendingData()
 		if ((IsTriggerEnabled(ERepFun_Variables) && FTsRep::Instance().SharedPrivateRepArchive()->IsValid() && FTsRep::Instance().GlobalRepArchive()->IsValid())
 			 || IsTriggerInRange(ERepFun_ObjPlayer_Tier1, ERepFun_ObjPlayer_TierMax))
 		{
-			while (const FServerRawData* PendingData = PendingRawDataList.Pop())
+			const bool bObjectWorker = IsTriggerInRange(ERepFun_ObjPlayer_Tier1, ERepFun_ObjPlayer_TierMax);
+			FTsRepArchive* LastArchive = nullptr;
+			OBJECT_UNIQUE_TYPE LastObject = 0;
+			auto& Updates = PendingRawDataList.Detach();
+			for (const auto& Update : Updates)
 			{
+				const FServerRawData* PendingData = Update.Get();
 #if !UE_BUILD_SHIPPING
 				if (GIsDebugSpecificObjectNameEnabled && !GDebugSpecificObjectName.IsEmpty() && PendingData->Key == GDebugSpecificObjectName)
 				{
@@ -6046,10 +6060,16 @@ void FTsRepRunnable::ServerTickPendingData()
 				case EServerRawDataType::DataType_ObjSpecify2B:
 				case EServerRawDataType::DataType_ObjSpecify2B_Reliable:
 				{
-					if (IsTriggerInRange(ERepFun_ObjPlayer_Tier1, ERepFun_ObjPlayer_TierMax))
+					if (bObjectWorker)
 					{
-						// Must contains ObjGUID.
-						TsRepArchive = GetObjSpecifyTsRepArchive(PendingData->UniqueID);
+						// Consecutive fields usually belong to the same object. Object
+						// removal commands are drained outside this raw-value loop.
+						if (!LastArchive || LastObject != PendingData->UniqueID)
+						{
+							LastObject = static_cast<OBJECT_UNIQUE_TYPE>(PendingData->UniqueID);
+							LastArchive = GetObjSpecifyTsRepArchive(LastObject);
+						}
+						TsRepArchive = LastArchive;
 					}
 					break;
 				}
@@ -6158,8 +6178,8 @@ void FTsRepRunnable::ServerTickPendingData()
 						;
 					}
 				}
-				delete PendingData;
 			}
+			Updates.Reset();
 		}
 	}
 	if (IsTriggerInRange(ERepFun_ObjPlayer_Tier1, ERepFun_ObjPlayer_TierMax))
@@ -6693,11 +6713,102 @@ void FTsRepRunnable::PushStatOpData(const FString& InPropertyName, const EStatOp
 	PendingStatOpDataList.Push(new FStatOpData { InPropertyName, InOp, InValue });
 }
 
+static TAutoConsoleVariable<int32> CVarSendQueuePeerItems(TEXT("tsrep.SendQueuePeerItems"), 512, TEXT("Maximum Main outgoing queue items per player; minimum 1."));
+static TAutoConsoleVariable<int32> CVarSendQueuePeerBytes(TEXT("tsrep.SendQueuePeerBytes"), 512 * 1024, TEXT("Maximum Main outgoing payload bytes per player; minimum 65535."));
+static TAutoConsoleVariable<int32> CVarSendQueueTotalItems(TEXT("tsrep.SendQueueTotalItems"), 16384, TEXT("Maximum Main outgoing queue items; minimum per-player cap."));
+static TAutoConsoleVariable<int32> CVarSendQueueTotalBytes(TEXT("tsrep.SendQueueTotalBytes"), 64 * 1024 * 1024, TEXT("Maximum Main outgoing payload bytes; minimum per-player cap."));
+static TAutoConsoleVariable<float> CVarSendQueueMaxAge(TEXT("tsrep.SendQueueMaxAgeSeconds"), 5.0f, TEXT("Maximum outgoing/handshake item age; expired essential state retires that endpoint."));
+
+static TsRepClientFlowControl::FQueueLimits GetClientSendQueueLimits()
+{
+    TsRepClientFlowControl::FQueueLimits Limits;
+    Limits.PeerItems = FMath::Max(1, CVarSendQueuePeerItems.GetValueOnAnyThread());
+    Limits.PeerBytes = FMath::Max(65535, CVarSendQueuePeerBytes.GetValueOnAnyThread());
+    Limits.TotalItems = FMath::Max<int64>(Limits.PeerItems, CVarSendQueueTotalItems.GetValueOnAnyThread());
+    Limits.TotalBytes = FMath::Max<int64>(Limits.PeerBytes, CVarSendQueueTotalBytes.GetValueOnAnyThread());
+    Limits.MaxAgeSeconds = FMath::Max(0.1f, CVarSendQueueMaxAge.GetValueOnAnyThread());
+    return Limits;
+}
+
+// Confined to one tier's traversal of one player. No references to the
+// archive's scratch buffer or to a client's UObject survive staging. The
+// shared queue still owns each record separately and drains round-robin.
+struct FTsRepRunnable::FObjectSendBatch
+{
+	struct FRecord
+	{
+		TSharedPtr<const FTsRepWireSchemaEpoch, ESPMode::ThreadSafe> Epoch;
+		uint32 Generation;
+		int32 Priority;
+		EServerRawDataType Type;
+		uint8 Size;
+		uint8 Bytes[64];
+	};
+	FRecord Records[32];
+	int32 Count = 0;
+	double FirstAdded = 0;
+	FTsRepRunnable& Producer;
+	FTsRepRunnable& Main;
+	const TsRepClientFlowControl::FQueueLimits& Limits;
+	const uint64 Player;
+	const uint64 Endpoint;
+	const uint64 Session;
+
+	FObjectSendBatch(FTsRepRunnable& Owner, FTsRepRunnable& Sender,
+		const TsRepClientFlowControl::FQueueLimits& InLimits, uint64 PlayerId)
+		: Producer(Owner), Main(Sender), Limits(InLimits), Player(PlayerId),
+		  Endpoint(FServerBroadcastClientsData::Get().GetEndpointGeneration(Player)),
+		  Session(FServerBroadcastClientsData::Get().GetPrimarySessionToken(Player)) {}
+	~FObjectSendBatch() { Flush(); }
+
+	void Flush()
+	{
+		if (!Count) return;
+		const size_t Accepted = Main.PendingToSentDataList.TryPushBatch(Player, Count, FirstAdded, Limits,
+			[this](size_t I) { return Records[I].Size; },
+			[this](size_t I)
+			{
+				FRecord& Record = Records[I];
+				return new FServerSideData(Player, Record.Type, Record.Bytes, Record.Size,
+					Record.Priority, NO_NEED_RETRY, false, 0, Endpoint, Session,
+					MoveTemp(Record.Epoch), Record.Generation);
+			});
+		if (Accepted != static_cast<size_t>(Count))
+		{
+			Main.ReportClientSendOverflow(Player, Endpoint, Session);
+		}
+#if UE_BUILD_DEVELOPMENT
+		if (Accepted) Producer.TraceWorkerPath(EWorkerTracePath::PropertyQueued, Player);
+#endif
+		Count = 0;
+	}
+
+	bool Stage(EServerRawDataType Type, const void* Bytes, SIZE_T Size, int32 Priority,
+		TSharedPtr<const FTsRepWireSchemaEpoch, ESPMode::ThreadSafe>& Epoch, uint32 Generation)
+	{
+		if (Size > sizeof(Records[0].Bytes))
+		{
+			Flush(); // Preserve FIFO before passing a large payload to the normal sender.
+			return false;
+		}
+		if (!Count) FirstAdded = FPlatformTime::Seconds();
+		FRecord& Record = Records[Count++];
+		Record.Type = Type;
+		Record.Size = static_cast<uint8>(Size);
+		Record.Priority = Priority;
+		Record.Epoch = MoveTemp(Epoch);
+		Record.Generation = Generation;
+		FMemory::Memcpy(Record.Bytes, Bytes, Size);
+		if (Count == UE_ARRAY_COUNT(Records)) Flush();
+		return true;
+	}
+};
+
 bool FTsRepRunnable::WriteToArchiveAndPush(const EServerRawDataType RawDataType,
 	FTsRepArchive* InTsRepArchive, const PLAYER_UNIQUE_TYPE InPlayerUniqueId,
 	const FTsRepNetGUIDPairData& InObjGUIDPairData, const OBJECT_UNIQUE_TYPE InObjectUniqueId,
 	const bool bIgnoreLOD, const bool bUsePreparedWrite,
-	ETsRepArchivePushOutcome* OutPushOutcome, uint64* OutPreparationCycles, FTsRepWriteBatch* Batch)
+	ETsRepArchivePushOutcome* OutPushOutcome, uint64* OutPreparationCycles, FTsRepWriteBatch* Batch, FObjectSendBatch* Sends)
 {
 	SCOPE_CYCLE_COUNTER(STAT_TsRepThread_ServerTickArchive_PushData)
 	if (OutPushOutcome)
@@ -6726,7 +6837,9 @@ bool FTsRepRunnable::WriteToArchiveAndPush(const EServerRawDataType RawDataType,
 				*UEnum::GetValueAsString(RawDataType));
 	}
 #endif
-	float RepLODLevelFactor = FTsRepUtils::CalculateReplicationLODFactor(InPlayerUniqueId, bIgnoreLOD ? 0 : InObjectUniqueId, false);
+	const bool bFullRate = bIgnoreLOD || InObjGUIDPairData.bAlwaysRelevant || bApplyAutonomousReliable;
+	const float RepLODLevelFactor = FTsRepUtils::CalculateReplicationLODFactor(
+		InPlayerUniqueId, bFullRate ? 0 : InObjectUniqueId, false);
 	uint32 OutBytesSkipped = 0;
 	// Reliability and LOD used to traverse the same property list separately. Compute both before
 	// Write mutates the change list, using one archive/player lookup and one property traversal.
@@ -6868,7 +6981,7 @@ bool FTsRepRunnable::WriteToArchiveAndPush(const EServerRawDataType RawDataType,
 						bNeedAck,
 						true,
 						InTsRepArchive->GetWireSchemaEpoch(),
-						InTsRepArchive->GetWireSchemaGeneration());
+						InTsRepArchive->GetWireSchemaGeneration(), Sends);
 					RecordDeliveryOutcome(AcceptedBytes > 0 ? ETsRepArchivePushOutcome::SerializedQueued :
 						ETsRepArchivePushOutcome::SerializedQueueRejected);
 				};
@@ -7146,8 +7259,11 @@ void FTsRepRunnable::ServerTickObjPlayerTsRepArchive()
 		// Hoisted out of the player loop: these were allocated and freed once per player (44x/tick on
 		// a loaded tier thread) purely to be refilled with the same order of magnitude of entries.
 		TSet<uint32> FoundObjKeys;
+		TArray<uint32> AllObjKeys;
 		TArray<FObjCandidate> Candidates;
 		FTsRepWriteBatch WriteBatch;
+		FTsRepRunnable* Main = FTsRep::Thread().Get(ERepFun_Main);
+		const auto QueueLimits = GetClientSendQueueLimits();
 
 		// [CandidateProfile] Aggregates how many (player, object) pairs this tick actually considered
 		// vs. how many survived relevancy, and how many players were treated as spectators for lack of
@@ -7228,7 +7344,12 @@ void FTsRepRunnable::ServerTickObjPlayerTsRepArchive()
 						++ProfNoLocationPlayers;
 					}
 				}
-				FoundObjKeys.Append(ObjCache.GetObjKeys());
+				// Use the map's existing key order, without building and hashing
+				// the same whole-world set for every spectator.
+				if (AllObjKeys.Num() != ObjCache.ObjectGUIDLookupMap.Num())
+				{
+					ObjCache.ObjectGUIDLookupMap.GenerateKeyArray(AllObjKeys);
+				}
 			}
 			else
 			{
@@ -7243,7 +7364,7 @@ void FTsRepRunnable::ServerTickObjPlayerTsRepArchive()
 			}
 			if (bCollectArchive3Diagnostics)
 			{
-				ProfObjectsGathered += FoundObjKeys.Num();
+				ProfObjectsGathered += bIsSpectator ? AllObjKeys.Num() : FoundObjKeys.Num();
 			}
 			if (bCollectArchive3Diagnostics)
 			{
@@ -7271,105 +7392,110 @@ void FTsRepRunnable::ServerTickObjPlayerTsRepArchive()
 			const uint64 FilterScoreStartCycles =
 				bCollectArchive3Diagnostics ? FPlatformTime::Cycles64() : 0;
 			Candidates.Reset();
-			Candidates.Reserve(FoundObjKeys.Num());
-			for (const uint32 ObjUniqueId : FoundObjKeys)
+			Candidates.Reserve(bIsSpectator ? AllObjKeys.Num() : FoundObjKeys.Num());
+			auto Gather = [&](const auto& Keys)
 			{
-				const TSharedPtr<FTsRepArchive>* ArchivePtr = TsRepArchiveList_ObjSpecify.Find(ObjUniqueId);
-				if (!ArchivePtr)
+				for (const uint32 ObjUniqueId : Keys)
 				{
-					if (bCollectArchive3Diagnostics)
+					const TSharedPtr<FTsRepArchive>* ArchivePtr = TsRepArchiveList_ObjSpecify.Find(ObjUniqueId);
+					if (!ArchivePtr)
 					{
-						++ProfMissingArchiveRejects;
-					}
-					continue;
-				}
-				FTsRepArchive* TsRepArchive = ArchivePtr->Get();
-				if (!TsRepArchive || !TsRepArchive->IsValid() || !TsRepArchive->HasBegunPlay())
-				{
-					if (bCollectArchive3Diagnostics)
-					{
-						++ProfInvalidArchiveRejects;
-					}
-					// ClearObj(ObjUniqueId);
-					continue;
-				}
-				const FTsRepNetGUIDPairData* ObjPair = ObjCache.Find(ObjUniqueId);
-				if (!ObjPair)
-				{
-					if (bCollectArchive3Diagnostics)
-					{
-						++ProfMissingGuidRejects;
-					}
-					continue;
-				}
-				if (!ObjPair->NetGUID.IsValid())
-				{
-					if (bCollectArchive3Diagnostics)
-					{
-						++ProfInvalidGuidRejects;
-					}
-					continue;
-				}
-				// Dirty/first-send archives always run. A clean archive may still need the relevancy
-				// check when this player is not currently relevant: entering distance (or inheriting
-				// parent relevancy) sets bOutNewlyAdded and schedules the required full-state resend.
-				// Once relevancy is established, clean archives retain the fast path.
-				const bool bArchiveNeedsWork = TsRepArchive->NeedsReplicationEvaluation(PlayerUniqueId);
-				if (!bArchiveNeedsWork)
-				{
-					// Keep the common dirty path at one gate lookup. Established-relevancy membership
-					// is needed only to decide whether a clean candidate can be culled safely.
-					const bool bHasEstablishedRelevancy =
-						FObjGUIDCacheData::IsRelevancyPair(*ObjPair, PlayerUniqueId);
-					if (!TsRepCandidateWorkGate::ShouldEvaluate(
-						bArchiveNeedsWork,
-						bHasEstablishedRelevancy,
-						PlayerUniqueId == REPLAY_CLIENT_UNIQUE_ID))
-					{
-						if (bCollectArchive3GateCounts)
+						if (bCollectArchive3Diagnostics)
 						{
-							++ProfCleanCulled;
+							++ProfMissingArchiveRejects;
 						}
 						continue;
 					}
-				}
-				if (bShadowEarlyCull)
-				{
-					ObjPlayerEarlyCullShadow.Predict(ObjUniqueId, TsRepArchive3Relevancy::PredictRootReject(
-						PlayerUniqueId == REPLAY_CLIENT_UNIQUE_ID,
-						FObjGUIDCacheData::IsRelevancyPair(*ObjPair, PlayerUniqueId),
-						ObjPair->OuterNetGUID.IsValid(), ObjPair->bOnlyRelevancyToOwner, bHasPlayerLocation));
-				}
-				// Ordering rules live in TsRepCandidateOrder so the automation tests
-				// (TsRep.CandidateOrder.*) cover the same code production runs. Spectators are left
-				// unscored -- see the sort guard below.
-				float SortKey = 0.0f;
-				if (!bIsSpectator)
-				{
-					// Matches FObjGUIDCacheData::IsOwner, without the map lookup.
-					const bool bIsOwner = PlayerUniqueId > 0 && ObjPair->OwnerPlayerUniqueId == PlayerUniqueId;
-					double DistanceSquared = 0.0;
-					if (!bIsOwner)
+					FTsRepArchive* TsRepArchive = ArchivePtr->Get();
+					if (!TsRepArchive || !TsRepArchive->IsValid() || !TsRepArchive->HasBegunPlay())
 					{
-						// Mirrors GetDistance's parent fallback, minus the sqrt. Zero-initialized
-						// because FVector_NetQuantize's default ctor does not initialize and Find only
-						// writes on a hit (the same trap GetDistance itself still has).
-						FVector_NetQuantize ObjLocation(FVector::ZeroVector);
-						if (!FTsRep::Cache().ObjLocationList.Find(ObjUniqueId, ObjLocation))
+						if (bCollectArchive3Diagnostics)
 						{
-							if (const OBJECT_UNIQUE_TYPE ParentObjUniqueId = ObjCache.GetParentObjUniqueIdPair(*ObjPair))
-							{
-								FTsRep::Cache().ObjLocationList.Find(ParentObjUniqueId, ObjLocation);
-							}
+							++ProfInvalidArchiveRejects;
 						}
-						// CachedPlayerLocation, not PlayerLocation: same source GetDistance reads, so
-						// the ordering matches the distance the relevancy check will compute.
-						DistanceSquared = FVector::DistSquared(CachedPlayerLocation, ObjLocation);
+						// ClearObj(ObjUniqueId);
+						continue;
 					}
-					SortKey = TsRepCandidateOrder::MakeSortKey(bIsOwner, DistanceSquared);
+					const FTsRepNetGUIDPairData* ObjPair = ObjCache.Find(ObjUniqueId);
+					if (!ObjPair)
+					{
+						if (bCollectArchive3Diagnostics)
+						{
+							++ProfMissingGuidRejects;
+						}
+						continue;
+					}
+					if (!ObjPair->NetGUID.IsValid())
+					{
+						if (bCollectArchive3Diagnostics)
+						{
+							++ProfInvalidGuidRejects;
+						}
+						continue;
+					}
+					// Dirty/first-send archives always run. A clean archive may still need the relevancy
+					// check when this player is not currently relevant: entering distance (or inheriting
+					// parent relevancy) sets bOutNewlyAdded and schedules the required full-state resend.
+					// Once relevancy is established, clean archives retain the fast path.
+					const bool bArchiveNeedsWork = TsRepArchive->NeedsReplicationEvaluation(PlayerUniqueId);
+					if (!bArchiveNeedsWork)
+					{
+						// Keep the common dirty path at one gate lookup. Established-relevancy membership
+						// is needed only to decide whether a clean candidate can be culled safely.
+						const bool bHasEstablishedRelevancy =
+							FObjGUIDCacheData::IsRelevancyPair(*ObjPair, PlayerUniqueId);
+						if (!TsRepCandidateWorkGate::ShouldEvaluate(
+							bArchiveNeedsWork,
+							bHasEstablishedRelevancy,
+							PlayerUniqueId == REPLAY_CLIENT_UNIQUE_ID))
+						{
+							if (bCollectArchive3GateCounts)
+							{
+								++ProfCleanCulled;
+							}
+							continue;
+						}
+					}
+					if (bShadowEarlyCull)
+					{
+						ObjPlayerEarlyCullShadow.Predict(ObjUniqueId, TsRepArchive3Relevancy::PredictRootReject(
+							PlayerUniqueId == REPLAY_CLIENT_UNIQUE_ID,
+							FObjGUIDCacheData::IsRelevancyPair(*ObjPair, PlayerUniqueId),
+							ObjPair->OuterNetGUID.IsValid(), ObjPair->bOnlyRelevancyToOwner, bHasPlayerLocation));
+					}
+					// Ordering rules live in TsRepCandidateOrder so the automation tests
+					// (TsRep.CandidateOrder.*) cover the same code production runs. Spectators are left
+					// unscored -- see the sort guard below.
+					float SortKey = 0.0f;
+					if (!bIsSpectator)
+					{
+						// Matches FObjGUIDCacheData::IsOwner, without the map lookup.
+						const bool bIsOwner = PlayerUniqueId > 0 && ObjPair->OwnerPlayerUniqueId == PlayerUniqueId;
+						double DistanceSquared = 0.0;
+						if (!bIsOwner)
+						{
+							// Mirrors GetDistance's parent fallback, minus the sqrt. Zero-initialized
+							// because FVector_NetQuantize's default ctor does not initialize and Find only
+							// writes on a hit (the same trap GetDistance itself still has).
+							FVector_NetQuantize ObjLocation(FVector::ZeroVector);
+							if (!FTsRep::Cache().ObjLocationList.Find(ObjUniqueId, ObjLocation))
+							{
+								if (const OBJECT_UNIQUE_TYPE ParentObjUniqueId = ObjCache.GetParentObjUniqueIdPair(*ObjPair))
+								{
+									FTsRep::Cache().ObjLocationList.Find(ParentObjUniqueId, ObjLocation);
+								}
+							}
+							// CachedPlayerLocation, not PlayerLocation: same source GetDistance reads, so
+							// the ordering matches the distance the relevancy check will compute.
+							DistanceSquared = FVector::DistSquared(CachedPlayerLocation, ObjLocation);
+						}
+						SortKey = TsRepCandidateOrder::MakeSortKey(bIsOwner, DistanceSquared);
+					}
+					Candidates.Add(FObjCandidate { SortKey, ObjUniqueId, TsRepArchive });
 				}
-				Candidates.Add(FObjCandidate { SortKey, ObjUniqueId, TsRepArchive });
-			}
+			};
+			if (bIsSpectator) Gather(AllObjKeys);
+			else Gather(FoundObjKeys);
 			if (bCollectArchive3GateCounts)
 			{
 				ProfCandidates += Candidates.Num();
@@ -7394,6 +7520,15 @@ void FTsRepRunnable::ServerTickObjPlayerTsRepArchive()
 				ProfSortCycles += FPlatformTime::Cycles64() - SortStartCycles;
 			}
 
+			TOptional<FObjectSendBatch> Sends;
+			// Detailed diagnostics need immediate per-item admission results.
+			// Replay admission also acquires a recording lease per item.
+			if (Main && !bCollectArchive3Diagnostics && PlayerUniqueId != REPLAY_CLIENT_UNIQUE_ID &&
+				!FTsRep::Cache().bIsNetProfileEnabled && !GIsTsRepThreadDebugEnabled &&
+				GPlayerUniqueIdToDebug.IsEmpty() && !GObjSpecificDataSendTraceEnabled)
+			{
+				Sends.Emplace(*this, *Main, QueueLimits, PlayerUniqueId);
+			}
 			const uint64 VisitStartCycles =
 				bCollectArchive3Diagnostics ? FPlatformTime::Cycles64() : 0;
 			for (const FObjCandidate& Candidate : Candidates)
@@ -7502,7 +7637,7 @@ void FTsRepRunnable::ServerTickObjPlayerTsRepArchive()
 							bPreparedWriteEnabled,
 							bCollectArchive3Diagnostics ? &PushOutcome : nullptr,
 							bCollectArchive3Diagnostics ? &PreparationCycles : nullptr,
-							NumTierPlayers > 1 ? &WriteBatch : nullptr);
+							NumTierPlayers > 1 ? &WriteBatch : nullptr, Sends.IsSet() ? &Sends.GetValue() : nullptr);
 						if (bCollectArchive3Diagnostics)
 						{
 							ProfWriteOutcomes.Record(PushOutcome);
@@ -8861,11 +8996,6 @@ void FTsRepRunnable::ServerTickStatData()
 	}
 }
 
-static TAutoConsoleVariable<int32> CVarSendQueuePeerItems(TEXT("tsrep.SendQueuePeerItems"), 512, TEXT("Maximum Main outgoing queue items per player; minimum 1."));
-static TAutoConsoleVariable<int32> CVarSendQueuePeerBytes(TEXT("tsrep.SendQueuePeerBytes"), 512 * 1024, TEXT("Maximum Main outgoing payload bytes per player; minimum 65535."));
-static TAutoConsoleVariable<int32> CVarSendQueueTotalItems(TEXT("tsrep.SendQueueTotalItems"), 16384, TEXT("Maximum Main outgoing queue items; minimum per-player cap."));
-static TAutoConsoleVariable<int32> CVarSendQueueTotalBytes(TEXT("tsrep.SendQueueTotalBytes"), 64 * 1024 * 1024, TEXT("Maximum Main outgoing payload bytes; minimum per-player cap."));
-static TAutoConsoleVariable<float> CVarSendQueueMaxAge(TEXT("tsrep.SendQueueMaxAgeSeconds"), 5.0f, TEXT("Maximum outgoing/handshake item age; expired essential state retires that endpoint."));
 static TAutoConsoleVariable<bool> CVarTsRepPacketCompression(
 	TEXT("tsrep.PacketCompression"), true,
 	TEXT("Compress live full packets when the client advertises LZ4 and the compressed frame saves at least 16 bytes."));
@@ -8873,17 +9003,6 @@ static TAutoConsoleVariable<int32> CVarSendDrainItems(TEXT("tsrep.SendDrainItems
 static TAutoConsoleVariable<int32> CVarSendDrainBytes(TEXT("tsrep.SendDrainBytes"), 4 * 1024 * 1024, TEXT("Maximum payload bytes promoted per Main tick, plus at most one item; minimum 65535."));
 static TAutoConsoleVariable<int32> CVarRecoveryDrainWork(TEXT("tsrep.RecoveryDrainWork"), 256, TEXT("Maximum deferred-entry checks and retry cache lookups across all clients per sending tick; minimum 4."));
 static TAutoConsoleVariable<int32> CVarRecoveryPeerWork(TEXT("tsrep.RecoveryPeerWork"), 32, TEXT("Maximum retry cache lookups per player per send tick across raw and divided recovery. Minimum 1."));
-
-static TsRepClientFlowControl::FQueueLimits GetClientSendQueueLimits()
-{
-    TsRepClientFlowControl::FQueueLimits Limits;
-    Limits.PeerItems = FMath::Max(1, CVarSendQueuePeerItems.GetValueOnAnyThread());
-    Limits.PeerBytes = FMath::Max(65535, CVarSendQueuePeerBytes.GetValueOnAnyThread());
-    Limits.TotalItems = FMath::Max<int64>(Limits.PeerItems, CVarSendQueueTotalItems.GetValueOnAnyThread());
-    Limits.TotalBytes = FMath::Max<int64>(Limits.PeerBytes, CVarSendQueueTotalBytes.GetValueOnAnyThread());
-    Limits.MaxAgeSeconds = FMath::Max(0.1f, CVarSendQueueMaxAge.GetValueOnAnyThread());
-    return Limits;
-}
 
 static void FailReplayRecording(const std::shared_ptr<TsRepClientFlowControl::FReplayRecordingState>& State)
 {
@@ -9563,6 +9682,7 @@ void FTsRepRunnable::ServerTickSendingData()
 			STAT_TsRepThread_SendingDataHandshakeDrain,
 			bCollectSendingDataProfile);
 
+		if (!PendingToSendWhenFinishHandshake.IsEmpty())
 		for (PLAYER_UNIQUE_TYPE OutPlayerUniqueId : FServerBroadcastClientsData::Get().GetKeys())
 		{
             if (PendingItemsRemaining <= 0 || PendingBytesRemaining <= 0) break;
@@ -9694,8 +9814,8 @@ void FTsRepRunnable::ServerTickSendingData()
             delete PendingData;
             continue;
         }
-		bool bPlayerExists = FServerBroadcastClientsData::Get().Contains(PendingData->ToPlayerId);
-		if (!bPlayerExists)
+		const auto* Recipient = FServerBroadcastClientsData::Get().ServerBroadcastClients.Find(PendingData->ToPlayerId);
+		if (!Recipient)
 		{
 			const PLAYER_UNIQUE_TYPE ToPlayerId = PendingData->ToPlayerId;
 			if (RecentlyDisconnectClientConnections.Contains(ToPlayerId))
@@ -9770,8 +9890,13 @@ void FTsRepRunnable::ServerTickSendingData()
 			continue;
 		}
         const auto* HandshakeBacklog = PendingToSendWhenFinishHandshake.Find(PendingData->ToPlayerId);
+        // The record's route already passed IsEndpointRouteActive above. Match
+        // Main's own handshake to that exact route without taking the lifecycle
+        // locks twice. ServerSend still checks the route before transmission.
+        const bool bReady = PendingData->ToPlayerId == REPLAY_CLIENT_UNIQUE_ID ||
+            Recipient->Get().IsReadyForValidatedRoute(PendingData->EndpointGeneration, PendingData->PrimarySessionToken);
         if (TsRepClientFlowControl::MustWaitForHandshake(
-            FServerBroadcastClientsData::Get().IsValid(PendingData->ToPlayerId),
+            bReady,
             HandshakeBacklog && !HandshakeBacklog->IsEmpty()))
 		{
 			if (bCollectSendingDataProfile)
@@ -10133,11 +10258,19 @@ void FTsRepRunnable::ServerTickSendingData()
 		}
 	}
 
+	if (!DidSentMsgPlayerList.IsEmpty())
+	{
+		if (FTsRepRouterRunnable* Router = FTsRepRouter::GetTsRouterThread())
+		{
+			Router->WakeForClientSends();
+		}
+	}
+
 	// Per-player → global aggregate for the dashboard.
 	// Runs on the Connection thread (same thread that owns PlayerMissingPacketStatsMap),
 	// then STAT_SET_VALUE hands the result to the Profile thread via the queue.
 	// Cost: O(NumPlayers) every tick — comfortable up to a few thousand players.
-	if (PlayerMissingPacketStatsMap.Num() > 0)
+	if (GIsTsRepThreadStatEnabled && PlayerMissingPacketStatsMap.Num() > 0)
 	{
 		uint64 TotalSentSum = 0;
 		uint64 TotalResentSum = 0;
@@ -10566,7 +10699,7 @@ void FTsRepRunnable::PushUStruct(const FString& Key, const TArray<uint8>& Value,
 
 SIZE_T FTsRepRunnable::PushObjData(const void* Data, const SIZE_T DataSizeBytes, const PLAYER_UNIQUE_TYPE InPlayerUniqueId, const uint16 InDSPort, const FNetworkGUID& InGUID, TSREP_DEBUG_STR_PARAM int32 InPriority, bool bInNeedAck, bool bEnforceLocalTracking,
 	TSharedPtr<const FTsRepWireSchemaEpoch, ESPMode::ThreadSafe> InWireSchemaEpoch,
-	const uint32 InWireSchemaGeneration) const
+	const uint32 InWireSchemaGeneration, FObjectSendBatch* Sends) const
 {
 	SCOPE_CYCLE_COUNTER(STAT_TsRepThread_Push)
 	IS_TS_REP_THREAD()
@@ -10671,6 +10804,12 @@ SIZE_T FTsRepRunnable::PushObjData(const void* Data, const SIZE_T DataSizeBytes,
 	}
 
 	TsRepWriter.CopyFrom(Data, DataSizeBytes);
+	if (Sends && Sends->Stage(RawDataType, TsRepWriter.GetData(), TsRepWriter.GetDataSize(),
+		InPriority, InWireSchemaEpoch, InWireSchemaGeneration))
+	{
+		check(Sends->Player == InPlayerUniqueId);
+		return TsRepWriter.GetDataSize();
+	}
 	const FServerBroadcastClientsData& ProducerClients =
 		FServerBroadcastClientsData::Get();
 	const uint64 EndpointGeneration =

@@ -14,7 +14,7 @@ public:
 
 	void Install(UWorld* World);
 	void Start();
-	FString Finish();
+	FString Finish(double& OutBeginSeconds, double& OutEndSeconds);
 	static FString Header();
 
 private:

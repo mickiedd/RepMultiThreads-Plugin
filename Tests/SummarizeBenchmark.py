@@ -6,10 +6,11 @@ import json
 import math
 import re
 from pathlib import Path
-from statistics import median
+from statistics import mean, median
 
 
 CLIENT_LATENCY = "property_p50_ms property_p95_ms rpc_p50_ms rpc_p95_ms".split()
+FRAME_TIMING = ["elapsed_s", "frames", "fps"]
 SERVER = ("echo_p50_ms echo_p95_ms elapsed_s frames fps world_mean_ms world_p95_ms "
           "flush_mean_ms flush_p95_ms process_cpu_pct game_thread_cpu_pct "
           "primary_bytes primary_packets secondary_bytes secondary_packets "
@@ -24,13 +25,15 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def read_peer(path, phases, server=False, require_native=False):
+def read_peer(path, phases, server=False, require_native=False, require_client_fps=False):
     fields = ["echoes"] + SERVER if server else ["observed", "rpcs"] + CLIENT_LATENCY
     with path.open(encoding="utf-8-sig", newline="") as source:
         reader = csv.DictReader(source, strict=True)
         header = reader.fieldnames or []
         if server and (require_native or any(key in header for key in NATIVE)):
             fields += NATIVE
+        if not server and (require_client_fps or any(key in header for key in FRAME_TIMING)):
+            fields += FRAME_TIMING
         missing = (set(phases[0]) | set(fields)) - set(header)
         require(not missing and len(header) == len(set(header)), f"{path} missing {missing} or duplicate headers")
         rows = list(reader)
@@ -52,9 +55,12 @@ def read_peer(path, phases, server=False, require_native=False):
             row[name] = value
         for name in ("echo",) if server else ("rpc", "property"):
             require(row[name + "_p50_ms"] <= row[name + "_p95_ms"], f"{where} inverted {name} percentiles")
+        if "fps" in row:
+            require(all(row[key] > 0 for key in FRAME_TIMING), f"{where} missing frame measurements")
+            require(abs(row["fps"] - row["frames"] / row["elapsed_s"]) <= 0.001,
+                    f"{where} fps disagrees with frame count and elapsed time")
         if server:
-            for key in ("elapsed_s", "frames", "fps", "primary_bytes", "primary_packets",
-                        "process_mcycles_s", "game_thread_mcycles_s"):
+            for key in ("primary_bytes", "primary_packets", "process_mcycles_s", "game_thread_mcycles_s"):
                 require(row[key] > 0, f"{where} missing {key}")
             for key in ("secondary_bytes", "secondary_packets"):
                 require((row[key] > 0) == (expected["mode"] != "Native"), f"{where} unexpected {key}={row[key]}")
@@ -80,7 +86,7 @@ def check_native(row, mode, seconds, where):
                 f"{where} native_hz={rate} outside {1 - tolerance:g} to {1 + tolerance:g} Hz")
 
 
-def read_run(folder, pair, mode, loads, hz, seconds, client_count, require_native=False):
+def read_run(folder, pair, mode, loads, hz, seconds, client_count, require_native=False, require_client_fps=False):
     require(not (folder / "fail.flag").exists(), f"{folder} contains fail.flag")
     require((folder / "pass.flag").is_file(), f"{folder} missing pass.flag")
     names = [f"client{i}.csv" for i in range(1, client_count + 1)]
@@ -93,7 +99,7 @@ def read_run(folder, pair, mode, loads, hz, seconds, client_count, require_nativ
     phases = [dict(mode=mode, phase=i, actors=n, hz=hz, updates=steps * n, events=steps * ((n + 19) // 20))
               for i, n in enumerate(loads, 1)]
     server = read_peer(folder / "server.csv", phases, server=True, require_native=require_native)
-    clients = [read_peer(folder / name, phases) for name in names]
+    clients = [read_peer(folder / name, phases, require_client_fps=require_client_fps) for name in names]
     for phase, sender, peers in zip(phases, server, zip(*clients)):
         if "native_hz" in sender:
             check_native(sender, mode, seconds, f"{folder} phase {phase['phase']}")
@@ -105,6 +111,11 @@ def read_run(folder, pair, mode, loads, hz, seconds, client_count, require_nativ
         total = sender["primary_bytes"] + sender["secondary_bytes"]
         packets = sender["primary_packets"] + sender["secondary_packets"]
         elapsed = sender["elapsed_s"]
+        rates = [peer["fps"] for peer in peers if "fps" in peer]
+        if rates:
+            for name, peer in zip(names, peers):
+                require(peer.get("elapsed_s") == elapsed,
+                        f"{folder / name} phase {phase['phase']} missing or mismatched server timing window")
         yield dict(pair=pair, phase=phase["phase"], mode=mode, actors=phase["actors"], hz=hz,
                    samples=1, updates=phase["updates"], events=phase["events"],
                    stamp_offered=offered, observed=observed, stamp_pct=100 * observed / offered,
@@ -112,13 +123,18 @@ def read_run(folder, pair, mode, loads, hz, seconds, client_count, require_nativ
                    **{key: median(peer[key] for peer in peers) for key in CLIENT_LATENCY},
                    **{key: sender[key] for key in SERVER},
                    bytes=total, packets=packets, kB_s=total / (1000 * elapsed), packets_s=packets / elapsed,
-                   clients=client_count, native_passes=sender.get("native_passes"), native_hz=sender.get("native_hz"))
+                   clients=client_count, native_passes=sender.get("native_passes"), native_hz=sender.get("native_hz"),
+                   client_frames=sum(peer["frames"] for peer in peers) if rates else None,
+                   client_fps_mean=mean(rates) if rates else None, client_fps_min=min(rates) if rates else None)
 
 
 def summarize(runs):
     groups = {}
+    timing_formats = set()
     for row in runs:
         groups.setdefault((row["mode"], row["actors"], row["hz"], row["clients"]), []).append(row)
+        timing_formats.add(row["client_frames"] is not None)
+    require(len(timing_formats) <= 1, "Missing client frame measurements in some runs")
     for (mode, actors, hz, clients), rows in groups.items():
         row = dict(mode=mode, actors=actors, hz=hz, samples=len(rows))
         row.update({key: sum(item[key] for item in rows) for key in COUNTS})
@@ -129,6 +145,9 @@ def summarize(runs):
         require(not measured or len(measured) == len(rows), f"{mode} {actors} actors missing native rates in some runs")
         row["native_passes"] = sum(item["native_passes"] for item in measured) if measured else None
         row["native_hz"] = median(item["native_hz"] for item in measured) if measured else None
+        # Each phase in a group has the same client count, so every client window has equal weight.
+        for key, aggregate in (("client_frames", sum), ("client_fps_mean", mean), ("client_fps_min", min)):
+            row[key] = aggregate(item[key] for item in rows) if rows[0][key] is not None else None
         yield row
 
 
@@ -190,6 +209,17 @@ def report(config, rows, folders):
     for row in rows:
         lines.append(("| {mode} | {actors} | {samples} | {stamp_pct:.2f}% | {property_p50_ms:.2f} / "
                       "{property_p95_ms:.2f} | {rpc_p50_ms:.2f} / {rpc_p95_ms:.2f} | {echo_p95_ms:.2f} |").format(**row))
+    if rows[0]["client_fps_mean"] is not None:
+        lines += ["", "## Game frame rates", "",
+                  "| Mode | Actors | Server FPS | Mean client FPS | Slowest client FPS | Client frames |",
+                  "|---|---:|---:|---:|---:|---:|"]
+        for row in rows:
+            lines.append(("| {mode} | {actors} | {fps:.2f} | {client_fps_mean:.2f} | "
+                          "{client_fps_min:.2f} | {client_frames:,} |").format(**row))
+        lines += ["", "Each client counted world tick completions inside the server's exact timed window "
+                  "using the shared Windows performance counter. The mean and minimum use all individual "
+                  "client windows across phases at each load. Client frames are summed. Server FPS is the "
+                  "median across phases. The tests ran with `-nullrhi`, so FPS counts game ticks with rendering disabled."]
     lines += ["", "## Server timing and traffic", "",
               "| Mode | Actors | FPS | Native Hz | World mean / p95 ms | Flush mean / p95 ms | CPU % | Game thread % | Process / game thread Mcycles/s | kB/s | Packets/s |",
               "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
@@ -205,7 +235,7 @@ def report(config, rows, folders):
         "- Native Hz measures Unreal's server actor replication passes per second. Where recorded, the audit expects one pass per frame in Native and one per second in worker modes. A dash marks older captures without these counters.",
         "- Each step updates four fields on every actor and emits one reliable multicast per group of up to 20 actors. Stamps observed counts unique property callbacks across all clients divided by offered updates across all clients. Intermediate states can coalesce.",
         f"- Latency runs from the server's step timestamp to the game-thread callback or returning echo. It includes scheduling and processing. Only observed stamps contribute. Client p50 and p95 values are medians of the {clients} client percentiles. Echo percentiles cover all responses on the server.",
-        "- Summary counts sum phases. Updates and events are offered per client. Observed stamps, RPCs and echoes span all clients. Timing, CPU, packet, byte and rate columns are medians of phase measurements. Percentiles are per phase, with no pooling of samples across phases.",
+        "- Summary counts sum phases. Updates and events are offered per client. Observed stamps, RPCs and echoes span all clients. Server timing, CPU, packet, byte and rate columns are medians of phase measurements. Percentiles are per phase, with no pooling of samples across phases.",
         "- World and flush timers can overlap. Server counters cover the measurement window. Callbacks may complete during the subsequent drain.",
         "- Windows kernel and user CPU time uses 100% per logical processor. Coarse accounting ticks can distort short bursts. QueryProcessCycleTime and QueryThreadCycleTime provide supplementary million cycles per second (Mcycles/s), which vary with CPU frequency.",
         "- Outbound server traffic combines primary payloads after packet handlers and secondary UDP sends to clients. It excludes IP/UDP headers, internal forwarding and client uplink. One kB is 1,000 bytes. Loopback results depend on local scheduling and competing activity.",
@@ -239,7 +269,8 @@ def main(root):
             folder = root / f"{mode}-{pair}"
             folders.append(folder)
             runs.extend(read_run(folder, pair, mode, loads, hz, seconds, clients,
-                                 require_native=cfg.get("WorkerNativeHz") == 1))
+                                 require_native=cfg.get("WorkerNativeHz") == 1,
+                                 require_client_fps=cfg.get("ClientFPS", False)))
 
     # Publish only after all expected processes, phases and counts have passed validation.
     summary = list(summarize(runs))

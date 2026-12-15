@@ -125,7 +125,9 @@ public:
     void ReportIncompatibleLordPacket();
 
     void LordInitRouterSocket();
-    void SlaveInitRouterSocket(uint16 InDSPort, uint16 InTsRepPort);
+    void SlaveInitRouterSocket(uint16 InDSPort, uint16 InTsRepPort, FTsRepRunnable* InMainWorker = nullptr);
+    void WakeForClientSends() { RouterWake->Trigger(); }
+    bool PopLocalClientPacket(TArray<uint8>& OutPacket);
 
     uint16 GetSlaveDSPort() const { return DSPort; }
 
@@ -153,6 +155,8 @@ private:
     friend class FTsRepRouterLegacyIPv4HolderTest;
     friend class FTsRepRouterProtocolDispatchTest;
     friend class FTsRepRouterProtocolEgressTest;
+    friend class FTsRepRouterSendWindowTest;
+    friend class FTsRepRouterLocalRelayTest;
     friend class FTsRepRouterRegistrationTransportTest;
     friend class FTsRepIPv6DiagnosticsRouterTest;
 #endif
@@ -218,6 +222,19 @@ private:
 
     FThreadSafeBool bRunning;
     FThreadSafeBool bLord;
+    FEventRef RouterWake;
+    // Published once with bSlaveSocketInitialized. The driver joins this router before Main.
+    FTsRepRunnable* MainWorker = nullptr;
+    uint16 LocalSourcePort = 0;
+    bool bWakeMainAfterReceive = false;
+    int32 LocalRelayPackets = 0;
+    double LocalRelaySeconds = 0.0;
+    static constexpr int32 MaxLocalClientPackets = 1024;
+    FCriticalSection LocalClientMutex;
+    TDeque<TArray<uint8>> LocalClientPackets;
+    bool IsLocalSlave(const FLordSideSlaveInfo& Slave) const;
+    bool RelayLocalClientTransfer(const FServerSideUniversalData& Transfer);
+    bool QueueLocalClientPacket(const FTsRepEndpointKey& Endpoint, const void* Data, int32 BytesReceived);
 
     // To Connect with Slave.
     FSocket* RouterReceivingSocket = nullptr;
@@ -235,14 +252,17 @@ private:
     TDeque<FTsRepRouterRoute> ActiveHighPriorityClients;
     TDeque<FTsRepRouterRoute> ActiveLowPriorityClients;
     TMap<FTsRepRouterRoute, FClientBandwidthTracker> ClientBandwidthTrackers;
+    // Router-thread only. Early send notifications share one 10 ms budget.
     uint64 ClientSendTickId = 0;
+    double ClientByteWindowStart = 0.0;
+    SIZE_T ClientBytesRemaining = 0;
     double LastClientStatePruneTimeSeconds = 0.0;
     // END.
 
 
     void LordTick();
     void LordHeartbeatTick();
-    void SlaveTick();
+    void SlaveTick(double WindowTimeSeconds = FPlatformTime::Seconds());
     uint32 ProcessClientMessages(
         auto& LockFreeFIFOQueue,
         FClientMessageCache& MessageCache,
@@ -295,6 +315,8 @@ public:
     // Lock-free after the first successful creation. During module shutdown this returns the
     // stopped, non-accepting runnable until every external producer has been joined.
     static FTsRepRouterRunnable* GetTsRouterThread();
+    // For server workers only. They are joined before the retained runnable is destroyed.
+    static FTsRepRouterRunnable* GetPublishedRouter() { return PublishedRouterRunnable.Load(); }
 
     // Phase 1: close admission and join the router thread, but retain and publish the runnable as
     // a safe sink for replication producers that are still unwinding.

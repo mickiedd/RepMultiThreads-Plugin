@@ -67,7 +67,7 @@ public:
 	UFUNCTION(Client, Reliable)
 	void Prepare(int32 Phase, int32 Actors);
 	UFUNCTION(Client, Reliable)
-	void Drain(int32 Phase);
+	void Drain(int32 Phase, double BeginSeconds, double EndSeconds);
 	UFUNCTION(Server, Reliable)
 	void Ready(int32 Phase, int32 Index);
 	UFUNCTION(Server, Reliable)
@@ -75,6 +75,10 @@ public:
 	int32 ClientIndex = 0;
 	bool bReady = false;
 	bool bCompleted = false;
+
+private:
+	void RecordClientFrame(UWorld* Current, ELevelTick TickType, float DeltaSeconds);
+	TArray<double> FrameEnds;
 };
 
 UCLASS()

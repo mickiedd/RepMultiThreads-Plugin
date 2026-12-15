@@ -218,7 +218,7 @@ bool UGameNetDriver::InitBase(bool bInitAsClient, FNetworkNotify* InNotify, cons
 		FTsRepRouterRunnable* Router = FTsRepRouter::GetTsRouterThread();
 		if (Router && !Router->IsValid())
 		{
-			Router->SlaveInitRouterSocket(PrimaryPort, WorkerPort);
+			Router->SlaveInitRouterSocket(PrimaryPort, WorkerPort, FTsRep::Thread()[ERepFun_Main]);
 		}
 		if (!Router || !Router->IsValid())
 		{
@@ -266,6 +266,13 @@ void UGameNetDriver::TickFlush(float DeltaSeconds)
 
 	TRACE_CPUPROFILER_EVENT_SCOPE(TickFlush_TsRepObjProcessing);
 	const bool bServer = IsRunningDedicatedServer();
+	// A native scan may open channels. Finish registration and the channel
+	// sync first on those frames. Otherwise overlap already queued RPCs
+	// with property comparison, without publishing the property frame early.
+	if (bServer && GetNativeReplicationPasses() == PreviousPasses)
+	{
+		FTsRepRunnable::PublishServerRPCs();
+	}
 	if (!bServer)
 	{
 		FTsRep::Cache().GFrameCounter.Store(GFrameCounter);

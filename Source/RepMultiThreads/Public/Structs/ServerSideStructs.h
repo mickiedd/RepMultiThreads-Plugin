@@ -293,6 +293,11 @@ struct REPMULTITHREADS_API FServerSideClientInfo
 	bool OwnsEndpoint(const FTsRepEndpointKey& InEndpoint) const;
 	bool HasCurrentPrimarySession() const;
 	bool IsHandshakeAccepted() const { return HandshakeStatus.IsAcceptConnection(); }
+	// For Main only, immediately after validating the queued record against the live route.
+	bool IsReadyForValidatedRoute(uint64 Generation, uint64 Session) const
+	{
+		return EndpointGeneration == Generation && PrimarySessionToken == Session && HandshakeStatus.IsValid();
+	}
 	uint64 GetEndpointGeneration() const { return EndpointGeneration; }
 	const FTsRepEndpointKey& GetEndpoint() const { return HandshakeStatus.GetEndpoint(); }
 	uint64 GetPrimarySessionToken() const { return PrimarySessionToken; }

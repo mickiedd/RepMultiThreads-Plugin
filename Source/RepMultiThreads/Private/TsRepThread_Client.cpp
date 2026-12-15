@@ -143,6 +143,66 @@ static constexpr int32 kDefaultPacketWriterCapacity = 1024 * 1000;
 static constexpr int32 kDefaultPacketWriterCapacity = 1024 * 4;
 #endif
 
+static void CloseTsRepClientSocket(FSocket* Socket)
+{
+	Socket->Close();
+	if (ISocketSubsystem* Subsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM))
+	{
+		Subsystem->DestroySocket(Socket);
+	}
+}
+
+FSocket* FTsRepRunnable::PinClientSocketForWait()
+{
+	FScopeLock Lock(&ClientEndpointHandshakeMutex);
+	check(!PinnedClientSocket);
+	PinnedClientSocket = ClientSocket;
+	return PinnedClientSocket;
+}
+
+void FTsRepRunnable::ReleaseClientSocketAfterWait(FSocket* Socket)
+{
+	FScopeLock Lock(&ClientEndpointHandshakeMutex);
+	check(Socket && Socket == PinnedClientSocket);
+	PinnedClientSocket = nullptr;
+	if (ClientSocket != Socket)
+	{
+		// The old endpoint was revoked while waiting. Closing it here keeps
+		// destruction off the game thread and cannot affect its successor.
+		Lock.Unlock();
+		CloseTsRepClientSocket(Socket);
+	}
+}
+
+bool FTsRepRunnable::WaitForClientRead(uint32 WaitMs)
+{
+	// A readable socket that made no receive progress (e.g. a zero-length
+	// datagram) must fall back to the normal timed wait instead of spinning.
+	if (bPlayingReplay || bClientReadWakePending)
+	{
+		bClientReadWakePending = false;
+		return false;
+	}
+	FSocket* Socket = PinClientSocketForWait();
+	if (!Socket) return false;
+
+	// RPC sends, session replacement and cancellation retain the handshake
+	// lock only for their own work. Stop joins the worker before teardown.
+	const double Start = FPlatformTime::Seconds();
+	const uint32 TimeoutMs = FMath::Min(WaitMs, 10u);
+	bClientReadWakePending = Socket->Wait(ESocketWaitConditions::WaitForRead, FTimespan::FromMilliseconds(TimeoutMs));
+	ReleaseClientSocketAfterWait(Socket);
+	// Some socket implementations fail immediately on error or unsupported
+	// waits. Sleep through any unspent timeout instead of polling again.
+	if (!bClientReadWakePending)
+	{
+		const int32 RemainingMs = static_cast<int32>(TimeoutMs) -
+			FMath::RoundToInt32((FPlatformTime::Seconds() - Start) * 1000.0);
+		if (RemainingMs > 0) WorkerWake->Wait(static_cast<uint32>(RemainingMs));
+	}
+	return true;
+}
+
 void FTsRepRunnable::DestroyClientSocket()
 {
 	FScopeLock HandshakeLock(&ClientEndpointHandshakeMutex);
@@ -168,19 +228,13 @@ void FTsRepRunnable::DestroyClientSocket()
 	{
 		UE_LOG(LogTsRepThread, Warning, TEXT("Client Socket Destroyed."));
 
-		if (ClientSocket->GetConnectionState() != SCS_ConnectionError)
-		{
-			ClientSocket->Close();
-		}
-
-		ISocketSubsystem* SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
-		if (SocketSubsystem)
-		{
-			SocketSubsystem->DestroySocket(ClientSocket);
-		}
-
+		FSocket* Retired = ClientSocket;
 		ClientSocket = nullptr;
 		RemoteServerAddress.Reset();
+		if (Retired != PinnedClientSocket)
+		{
+			CloseTsRepClientSocket(Retired);
+		}
 	}
 }
 
@@ -1772,7 +1826,7 @@ bool FTsRepRunnable::ClientReceivePacketData(const int32 BytesReceived, uint8* D
 				{
 					FTsRep::Cache().ReliableRPCs.Acknowledge(RPCIDPendingAcked);
 
-					UE_LOG(LogTsRepThread, Log, TEXT("%s %s for MsgId:%d, RPCID:%u"),
+					UE_LOG(LogTsRepThread, VeryVerbose, TEXT("%s %s for MsgId:%d, RPCID:%u"),
 						TEXT("ClientReceivePacketData"),
 						*UEnum::GetValueAsString(RawDataType),
 						OutMsgId, RPCIDPendingAcked);
@@ -1960,9 +2014,10 @@ void FTsRepRunnable::ClientTickReceivingMessage(bool& bClientSentSomething)
 			[&]() -> bool
 			{
 			uint32 PendingDataSize = 0;
-			// Double-check socket validity before accessing to prevent race conditions.
-			if (!ClientSocket || ClientSocket->GetConnectionState() == SCS_ConnectionError ||
-				!ClientSocket->HasPendingData(PendingDataSize))
+			// Protect the nonblocking read against a concurrent game-thread
+			// failure revoking this socket. Release before parsing or dispatch.
+			FScopeLock ReadLock(&ClientEndpointHandshakeMutex);
+			if (!ClientSocket || !ClientSocket->HasPendingData(PendingDataSize))
 			{
 				return false;
 			}
@@ -1970,12 +2025,6 @@ void FTsRepRunnable::ClientTickReceivingMessage(bool& bClientSentSomething)
 			bHadPendingData = true;
 			ReceivedPacketData.SetNumUninitialized(FMath::Min(PendingDataSize, kMaxUDPPacketSize));
 			int32 BytesReceived = 0;
-			// Validate socket one more time before RecvFrom to prevent mid-operation crashes.
-			if (!ClientSocket || ClientSocket->GetConnectionState() == SCS_ConnectionError)
-			{
-				UE_LOG(LogTsRepThread, Warning, TEXT("ClientSocket became invalid during receive operation, aborting."));
-				return false;
-			}
 			if (!SenderAddr.IsValid())
 			{
 				SenderAddr = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->CreateInternetAddr();
@@ -1985,6 +2034,8 @@ void FTsRepRunnable::ClientTickReceivingMessage(bool& bClientSentSomething)
 			{
 				return false;
 			}
+			bClientReadWakePending = false;
+			ReadLock.Unlock();
 			{
 				uint8* ActualData = static_cast<uint8*>(ReceivedPacketData.GetData());
 				int32 ActualCount = BytesReceived;
@@ -2118,12 +2169,14 @@ void FTsRepRunnable::ClientTickReceivingMessage(bool& bClientSentSomething)
 
 		// A cap hit is not a packet drop: remaining datagrams stay in the kernel queue for the next
 		// tick. Count only a true backlog, not a drain that happened to end exactly at the cap.
-		if (NumDatagramsDrained >= ReceivePacketBudget && ClientSocket &&
-			ClientSocket->GetConnectionState() != SCS_ConnectionError)
+		if (NumDatagramsDrained >= ReceivePacketBudget)
 		{
+			FScopeLock ReadLock(&ClientEndpointHandshakeMutex);
 			uint32 RemainingDataSize = 0;
-			if (ClientSocket->HasPendingData(RemainingDataSize))
+			if (ClientSocket && ClientSocket->HasPendingData(RemainingDataSize))
 			{
+				// Retain the existing yield after a full drain budget.
+				bClientReadWakePending = true;
 				INC_DWORD_STAT(STAT_TsRepThread_ClientReceiveDrainCapHits);
 				UE_LOG(LogTsRepThread, Verbose,
 					TEXT("[Reliability][Client] UDP receive drain hit its per-tick cap (%d); data remains queued (next datagram %u bytes)."),
@@ -2501,6 +2554,11 @@ void FTsRepRunnable::ClientDispatchReceivedData()
 {
 	if (!FTsRep::IsValid() || DriverTickRate.Load() <= 0) return;
 
+	// A game-thread send failure may revoke the endpoint and clear the
+	// receiving lists. Take ownership of one batch before building GT tasks.
+	FScopeLock BatchLock(&ClientEndpointHandshakeMutex);
+	if (ReceivedObjDataList.IsEmpty() && ReceivedRawDataList.IsEmpty() && NetLagClientObjDeferredQueue.IsEmpty()) return;
+
 	const float NetLagMs = DebugExecMap.Contains(EServerExecCmdType::Exec_NetLag)
 		? DebugExecMap[EServerExecCmdType::Exec_NetLag].NumberValue : 0.0f;
 	// Debugs End.
@@ -2542,26 +2600,22 @@ void FTsRepRunnable::ClientDispatchReceivedData()
 		NetLagClientObjDeferredQueue.Empty();
 	}
 
-	while (ReceivedObjDataList.Num() > 0)
+	auto Objects = MoveTemp(ReceivedObjDataList);
+	auto RawRecords = MoveTemp(ReceivedRawDataList);
+	const uint32 ExpectedClientSessionGeneration = ClientSessionGeneration.Load();
+	const uint64 BatchSession = ActiveWireSessionId.Load();
+	const bool bPayloadIsReplay = bPlayingReplay;
+	BatchLock.Unlock();
+
+	// Preserve property-before-RPC task order. Walk forward once, avoiding
+	// an array shift for every property ahead of a queued RPC.
+	for (const auto& Item : Objects)
 	{
-		FClientSideObjData* TmpReceivedData  = ReceivedObjDataList[0].Get();
+		FClientSideObjData* TmpReceivedData = Item.Get();
 		check(TmpReceivedData)
 		const uint64 ExpectedWireSessionId = TmpReceivedData->WireSessionId;
-		uint32 ExpectedClientSessionGeneration = 0;
-		bool bPayloadSessionAccepted = false;
+		if (!TsRepWireCompat::IsBufferedPayloadSessionAccepted(bPayloadIsReplay, ExpectedWireSessionId, BatchSession))
 		{
-			FScopeLock HandshakeLock(&ClientEndpointHandshakeMutex);
-			bPayloadSessionAccepted = TsRepWireCompat::IsBufferedPayloadSessionAccepted(
-				bPlayingReplay, TmpReceivedData->WireSessionId, ActiveWireSessionId.Load());
-			if (bPayloadSessionAccepted)
-			{
-				ExpectedClientSessionGeneration = ClientSessionGeneration.Load();
-			}
-		}
-		if (!bPayloadSessionAccepted)
-		{
-			TmpReceivedData->Clear();
-			ReceivedObjDataList.RemoveAt(0);
 			continue;
 		}
 		const auto RawData = TmpReceivedData->Data;
@@ -2569,7 +2623,7 @@ void FTsRepRunnable::ClientDispatchReceivedData()
 		auto FromDSPort = TmpReceivedData->FromDSPort;
 		auto ActorGUID = TmpReceivedData->ActorGUID;
 		auto PacketID = TmpReceivedData->PacketID;
-		auto DebugInfo = TmpReceivedData->DebugInfo;
+		auto DebugInfo = MoveTemp(TmpReceivedData->DebugInfo);
 		const EServerRawDataType RawDataType = TmpReceivedData->RawDataType;
 		if (GIsObjSpecifyBufferDebugEnabled && PacketID > 0)
 		{
@@ -2602,8 +2656,7 @@ void FTsRepRunnable::ClientDispatchReceivedData()
 					TEXT("[Exec_CorruptObjData] Corrupted obj-specific payload (filled %d bytes with 0xFF). PacketID[%d], ActorGUID[%llu], Remaining[%d]."),
 					InBuffer.Num(), PacketID, ActorGUID.ObjectId, static_cast<int32>(CorruptCmd->NumberValue));
 			}
-			const bool bPayloadIsReplay = bPlayingReplay;
-			FTsRep::Task().AddDelayTask([PacketID, InBuffer, FromDSPort, ActorGUID, DebugInfo, RawDataType, ExpectedClientSessionGeneration, ExpectedWireSessionId, bPayloadIsReplay]()
+			FTsRep::Task().AddDelayTask([PacketID, InBuffer = MoveTemp(InBuffer), FromDSPort, ActorGUID, DebugInfo = MoveTemp(DebugInfo), RawDataType, ExpectedClientSessionGeneration, ExpectedWireSessionId, bPayloadIsReplay]()
 			{
 				TRACE_CPUPROFILER_EVENT_SCOPE(AddDelayTask003);
 				FTsRepRunnable* MainRunnable = FTsRep::Thread()[ERepFun_Main];
@@ -2621,42 +2674,31 @@ void FTsRepRunnable::ClientDispatchReceivedData()
 					DebugInfo, ExpectedClientSessionGeneration, bPayloadIsReplay, &ResolvedObjName, ExpectedWireSessionId);
 			}
 #if !UE_BUILD_SHIPPING
-			, FString::Printf(TEXT("ClientExecReceivedObjSpecificData ObjGUID:%u"), ActorGUID.ObjectId)
+#if STATS
+			, FThreadStats::IsCollectingData() ? FString::Printf(TEXT("ClientExecReceivedObjSpecificData ObjGUID:%u"), ActorGUID.ObjectId) : FString()
+#else
+			, FString()
+#endif
 #endif
 // GFrameCounter does not advance during MoviePlayer, so this game-thread handoff must use zero-frame delay.
 			, 0
 			);
 		}
-		TmpReceivedData->Clear();
-		ReceivedObjDataList.RemoveAt(0);
 	}
-	int32 RawDataCount = 0;
-	while (ReceivedRawDataList.Num() > 0 && RawDataCount < ReceivedRawDataList.Num())
+	Objects.Reset();
+	int32 DeferredCount = 0;
+	for (int32 Index = 0; Index < RawRecords.Num(); ++Index)
 	{
-		FClientSideRawData* ReceivedRawData = ReceivedRawDataList[RawDataCount].Get();
+		FClientSideRawData* ReceivedRawData = RawRecords[Index].Get();
 		if (!ReceivedRawData)
 		{
-			break;
-		}
-		const uint64 ExpectedWireSessionId = ReceivedRawData->WireSessionId;
-		uint32 ExpectedClientSessionGeneration = 0;
-		bool bPayloadSessionAccepted = false;
-		{
-			FScopeLock HandshakeLock(&ClientEndpointHandshakeMutex);
-			bPayloadSessionAccepted = TsRepWireCompat::IsBufferedPayloadSessionAccepted(
-				bPlayingReplay, ReceivedRawData->WireSessionId, ActiveWireSessionId.Load());
-			if (bPayloadSessionAccepted)
-			{
-				ExpectedClientSessionGeneration = ClientSessionGeneration.Load();
-			}
-		}
-		if (!bPayloadSessionAccepted)
-		{
-			ReceivedRawData->Clear();
-			ReceivedRawDataList.RemoveAt(RawDataCount);
 			continue;
 		}
-		const auto RawData = ReceivedRawData->Data;
+		const uint64 ExpectedWireSessionId = ReceivedRawData->WireSessionId;
+		if (!TsRepWireCompat::IsBufferedPayloadSessionAccepted(bPayloadIsReplay, ExpectedWireSessionId, BatchSession))
+		{
+			continue;
+		}
 		auto RawDataSize = ReceivedRawData->DataSize;
 		EServerRawDataType RawDataType = ReceivedRawData->RawDataType;
 		const uint16 PacketID = ReceivedRawData->PacketID;
@@ -2669,7 +2711,8 @@ void FTsRepRunnable::ClientDispatchReceivedData()
 		{
 			// Not Ready To received Global Scope Data.
 			// Wait to next round.
-			++RawDataCount;
+			if (Index != DeferredCount) RawRecords[DeferredCount] = MoveTemp(RawRecords[Index]);
+			++DeferredCount;
 			UE_LOG(LogTsRepThread, Warning, TEXT("Skipping %s raw data (%d bytes) while waiting for archives. SharedReady=%s GlobalReady=%s"),
 				*UEnum::GetValueAsString(RawDataType),
 				RawDataSize,
@@ -2701,11 +2744,8 @@ void FTsRepRunnable::ClientDispatchReceivedData()
 		}
 		// Debugs End.
 
-		TArray<uint8> InBuffer;
-		InBuffer.Append(static_cast<uint8*>(RawData), RawDataSize);
-		const bool bPayloadIsReplay = bPlayingReplay;
 		const bool bReliableTransportDuplicateChecked = !bPayloadIsReplay && ReceivedRawData->bReliableTransportDuplicateChecked;
-		FTsRep::Task().AddDelayTask([this, RawDataType, RawDataSize, InBuffer, bNeedToAcked, bSharedArchiveReady, bGlobalArchiveReady, PacketID, ExpectedClientSessionGeneration, ExpectedWireSessionId, bPayloadIsReplay, bReliableTransportDuplicateChecked]()
+		FTsRep::Task().AddDelayTask([this, RawDataType, RawDataSize, Payload = MoveTemp(RawRecords[Index]), bNeedToAcked, bSharedArchiveReady, bGlobalArchiveReady, PacketID, ExpectedClientSessionGeneration, ExpectedWireSessionId, bPayloadIsReplay, bReliableTransportDuplicateChecked]()
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(AddDelayTask004);
 			FTsRepRunnable* MainRunnable = FTsRep::Thread()[ERepFun_Main];
@@ -2724,7 +2764,7 @@ void FTsRepRunnable::ClientDispatchReceivedData()
 					const TsRepWireCompat::ESchemaEnvelopeResult SchemaResult =
 						Archive
 							? TsRepWireCompat::ValidateSchemaEnvelope(
-								*Archive, InBuffer.GetData(), RawDataSize, SchemaView)
+								*Archive, static_cast<uint8*>(Payload->Data), RawDataSize, SchemaView)
 							: TsRepWireCompat::ESchemaEnvelopeResult::Malformed;
 					if (SchemaResult != TsRepWireCompat::ESchemaEnvelopeResult::Valid)
 					{
@@ -2825,7 +2865,7 @@ void FTsRepRunnable::ClientDispatchReceivedData()
 						FNetworkGUID OutObjGUID;
 						TRACE_CPUPROFILER_EVENT_SCOPE(SerializeToObject);
 						FString RPCDebugInfo;
-						FTsRepRPCArchive::SerializeToObject(const_cast<uint8*>(InBuffer.GetData()), RawDataSize, RawDataType, OutObjGUID, RPCDebugInfo, GClientBandwidthProfileEnabled, bReliableTransportDuplicateChecked);
+						FTsRepRPCArchive::SerializeToObject(static_cast<uint8*>(Payload->Data), RawDataSize, RawDataType, OutObjGUID, RPCDebugInfo, GClientBandwidthProfileEnabled, bReliableTransportDuplicateChecked);
 						if (!MainRunnable->IsDeferredClientPayloadSessionCurrent(
 								bPayloadIsReplay, ExpectedClientSessionGeneration, ExpectedWireSessionId))
 						{
@@ -2865,16 +2905,24 @@ void FTsRepRunnable::ClientDispatchReceivedData()
 			}
 		}
 #if !UE_BUILD_SHIPPING
-		, FString::Printf(TEXT("ClientExecReceivedRawData Type:%s"), *UEnum::GetValueAsString(RawDataType))
+#if STATS
+		, FThreadStats::IsCollectingData() ? FString::Printf(TEXT("ClientExecReceivedRawData Type:%s"), *UEnum::GetValueAsString(RawDataType)) : FString()
+#else
+		, FString()
+#endif
 #endif
 // GFrameCounter does not advance during MoviePlayer, so this game-thread handoff must use zero-frame delay.
 		, 0
 		);
-		ReceivedRawData->Clear();
-		if (RawDataCount < ReceivedRawDataList.Num())
-		{
-			ReceivedRawDataList.RemoveAt(RawDataCount);
-		}
+	}
+	RawRecords.SetNum(DeferredCount, EAllowShrinking::No);
+	FScopeLock RestoreLock(&ClientEndpointHandshakeMutex);
+	if (ExpectedClientSessionGeneration == ClientSessionGeneration.Load() && BatchSession == ActiveWireSessionId.Load())
+	{
+		// Only the worker appends arrivals. Reuse both buffers and keep any
+		// records awaiting an archive in their original order.
+		ReceivedObjDataList = MoveTemp(Objects);
+		ReceivedRawDataList = MoveTemp(RawRecords);
 	}
 }
 

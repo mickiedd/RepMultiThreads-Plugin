@@ -5,6 +5,7 @@
 // LogTsRepThread verbosity gate below depends on both, so include it explicitly rather
 // than relying on a transitive include from a neighbouring header.
 #include "Misc/Build.h"
+#include "Misc/ScopeLock.h"
 #include "TsRepArchive.h"
 #include "TsRepArchive3Relevancy.h"
 #include "IPAddress.h"
@@ -1046,6 +1047,9 @@ public:
 	static TAtomic<int32> DriverTickRate;
 	// Called once on the game thread after enqueuing comparison and relevancy updates.
 	static void PublishServerFrame(uint64 Frame);
+	static void PublishServerRPCs();
+	void WakeForNetwork() { WorkerWake->Trigger(); }
+	struct FObjectSendBatch;
 	uint32 GetWorkerThreadId() const { return CachedThreadId.Load(); }
 	bool IsRunning() const
 	{
@@ -1061,7 +1065,9 @@ public:
 	}
 	bool IsBroadcastSocketAvailable() const
 	{
-		return !IsRunningDedicatedServer() && ClientSocket != nullptr;
+		if (IsRunningDedicatedServer()) return false;
+		FScopeLock Lock(&ClientEndpointHandshakeMutex);
+		return ClientSocket != nullptr;
 	}
 	// Bind the loopback inbox on the game thread, before publishing DriverTickRate.
 	bool InitServerSockets(const uint16 Port, const uint16 InServerPort);
@@ -1084,7 +1090,7 @@ public:
 	// record only; pass it via TSREP_DEBUG_STR(...) so Shipping builds never construct the string.
 	SIZE_T PushObjData(const void* Data, SIZE_T DataSizeBytes, const PLAYER_UNIQUE_TYPE InPlayerUniqueId, const uint16 InDSPort, const FNetworkGUID& InGUID, TSREP_DEBUG_STR_PARAM int32 InPriority = 10, bool bInNeedAck = false, bool bEnforceLocalTracking = true,
 		TSharedPtr<const FTsRepWireSchemaEpoch, ESPMode::ThreadSafe> InWireSchemaEpoch = nullptr,
-		uint32 InWireSchemaGeneration = 0) const;
+		uint32 InWireSchemaGeneration = 0, FObjectSendBatch* Sends = nullptr) const;
 	SIZE_T PushRawData(const void* Data, SIZE_T DataSizeBytes, const OBJECT_UNIQUE_TYPE InObjUniqueID, const PLAYER_UNIQUE_TYPE InPlayerUniqueId, const EServerRawDataType InRawDataType, TSREP_DEBUG_STR_PARAM bool bNeedAcked = false, int32 InPriority = 10,
 		TSharedPtr<const FTsRepWireSchemaEpoch, ESPMode::ThreadSafe> InWireSchemaEpoch = nullptr,
 		uint32 InWireSchemaGeneration = 0) const;
@@ -1181,7 +1187,7 @@ public:
 		const PLAYER_UNIQUE_TYPE InPlayerUniqueId, const FTsRepNetGUIDPairData& InObjGUIDPairData,
 		const OBJECT_UNIQUE_TYPE InObjectUniqueId = 0, bool bIgnoreLOD = false,
 		bool bUsePreparedWrite = false, ETsRepArchivePushOutcome* OutPushOutcome = nullptr,
-		uint64* OutPreparationCycles = nullptr, FTsRepWriteBatch* Batch = nullptr);
+		uint64* OutPreparationCycles = nullptr, FTsRepWriteBatch* Batch = nullptr, FObjectSendBatch* Sends = nullptr);
 	void ServerTickObjPlayerTsRepArchive();
 
 	// Send ServerPRC Message
@@ -1256,6 +1262,7 @@ private:
 	friend class FTsRepClientIPv6GateStartupTest;
 	friend class FTsRepClientDatagramLossRecoveryTest;
 	friend class FTsRepPacketCompressionReceiveTest;
+	friend class FTsRepClientSocketWaitTest;
 	friend class FTsRepClientRPCReceiveDedupTest;
 	friend class FTsRepClientBufferedEndpointChallengeTest;
 	friend class FTsRepServerReliableRPCWindowTest;
@@ -1290,6 +1297,9 @@ private:
 	void DoEnableTrigger(ETsRepFunType InType, bool bEnabled);
 
 	FEventRef WorkerWake;
+	double NextSocketMaintenance = 0;
+	TAtomic<bool> bRPCsPublished{false};
+	bool HasPendingRPCs() const;
 	double CachedLastTickTimeSeconds = 0;
 	// Throttle for the [CandidateProfile] summary in ServerTickObjPlayerTsRepArchive
 	// (tsrep.ObjPlayerCandidateProfile.*). Per-runnable so each tier thread logs on its own cadence.
@@ -1471,7 +1481,36 @@ private:
 
 	// Thread4
 	// For raw data, waiting to Push
-	TLockFreePointerListFIFOWithCounter<FServerRawData, 0> PendingRawDataList;
+	// Raw values arrive in bursts, often many fields from one game tick.
+	// Detach a whole FIFO at once. Producers keep writing into the other
+	// array while the sole consumer applies the detached records.
+	class FRawInbox
+	{
+		FCriticalSection Guard;
+		TArray<TUniquePtr<FServerRawData>> Incoming;
+		TArray<TUniquePtr<FServerRawData>> Drain;
+		TAtomic<int32> Count{0};
+	public:
+		void Push(FServerRawData* Record)
+		{
+			FScopeLock Lock(&Guard);
+			Incoming.Emplace(Record);
+			Count.Store(Incoming.Num());
+		}
+		int32 Num() const { return Count.Load(); }
+		TArray<TUniquePtr<FServerRawData>>& Detach()
+		{
+			check(Drain.IsEmpty());
+			if (Num())
+			{
+				FScopeLock Lock(&Guard);
+				Swap(Drain, Incoming);
+				Count.Store(0);
+			}
+			return Drain;
+		}
+	};
+	FRawInbox PendingRawDataList;
 	TLockFreePointerListFIFOWithCounter<FServerAddNetTypeData, 0> PendingAddNetTypeList;
 	TLockFreePointerListFIFOWithCounter<FServerPlayerSpecifyAckedData, 0> PendingPlayerSpecifyAckedDataList;
 	TLockFreePointerListFIFOWithCounter<FServerObjectsAllAckedData, 0> PendingObjectsAllAckedDataList;
@@ -1514,6 +1553,13 @@ private:
 
 	// Client Side
 	FSocket* ClientSocket = nullptr;
+	// Only the receive worker can hold a pin. The handshake lock protects
+	// both pointers, but is never held during an OS readiness wait.
+	FSocket* PinnedClientSocket = nullptr;
+	FSocket* PinClientSocketForWait();
+	void ReleaseClientSocketAfterWait(FSocket* Socket);
+	bool WaitForClientRead(uint32 WaitMs);
+	bool bClientReadWakePending = false; // receive worker only
 	// Whole-message CRC16 circuit breaker. A genuine bit-flip is rare and interspersed with good packets;
 	// a SYSTEMIC mismatch (the server binary predates the CRC16 wire field, or its tsrep.PacketCRC is
 	// misconfigured) fails ~100% consecutively and would otherwise drop every packet forever — starving

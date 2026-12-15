@@ -5563,10 +5563,17 @@ void FAsyncTaskManager::Tick()
 
 				{
 #if STATS && !UE_BUILD_SHIPPING
-					FString StatName = FString::Printf(TEXT("AsyncTaskManager DoTask %s"), *Task->DebugName);
-					FScopeCycleCounter PropertyCycleCounter(FDynamicStats::CreateStatId<FStatGroup_STATGROUP_Game>(StatName));
+					if (FThreadStats::IsCollectingData())
+					{
+						const FString StatName = FString::Printf(TEXT("AsyncTaskManager DoTask %s"), *Task->DebugName);
+						FScopeCycleCounter Counter(FDynamicStats::CreateStatId<FStatGroup_STATGROUP_Game>(StatName));
+						bTaskCompleted = Task->DoTask();
+					}
+					else
 #endif
-					bTaskCompleted = Task->DoTask();
+					{
+						bTaskCompleted = Task->DoTask();
+					}
 				}
 
 				// A retry re-enqueues a fresh task with the same ID, so it remains tracked.

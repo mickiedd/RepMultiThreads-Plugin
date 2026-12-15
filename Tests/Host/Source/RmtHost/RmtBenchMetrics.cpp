@@ -204,7 +204,7 @@ FString FRmtBenchMetrics::Header()
 	return TEXT("elapsed_s,frames,fps,world_mean_ms,world_p95_ms,flush_mean_ms,flush_p95_ms,process_cpu_pct,game_thread_cpu_pct,primary_bytes,primary_packets,secondary_bytes,secondary_packets,process_mcycles_s,game_thread_mcycles_s,native_passes,native_hz");
 }
 
-FString FRmtBenchMetrics::Finish()
+FString FRmtBenchMetrics::Finish(double& OutBeginSeconds, double& OutEndSeconds)
 {
 	FState::FSnapshot End;
 	if (!State || !State->bActive || !State->Capture(End))
@@ -248,6 +248,8 @@ FString FRmtBenchMetrics::Finish()
 	};
 	// Win32 FILETIME counts 100 ns units. One saturated logical CPU is 100%.
 	const double Scale = 100. / (Seconds * 10000000.);
+	OutBeginSeconds = Begin.Seconds;
+	OutEndSeconds = End.Seconds;
 	return FString::Printf(TEXT("%.6f,%d,%.3f,%s,%s,%.4f,%.4f,%llu,%llu,%llu,%llu,%.3f,%.3f,%llu,%.6f"),
 		Seconds, State->Frames, State->Frames / Seconds, *Summary(State->WorldMs), *Summary(State->FlushMs),
 		(End.ProcessTime - Begin.ProcessTime) * Scale, (End.ThreadTime - Begin.ThreadTime) * Scale,

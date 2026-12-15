@@ -33,9 +33,13 @@ The default primary UDP port is 7777. The worker binds a loopback UDP port equal
 
 ## Scheduling and packet compression
 
-The game thread signals workers after comparing properties and publishing the current frame. Producers signal the send worker at the end of a batch. Timers still service sockets, deferred state and retries. The default `tsrep.MaxTsPendingTickRate=0.1` allows a pending pass every 100 ms. Set it to `0` on a latency-sensitive server to allow a pass each published frame. The separate property frequency limiter measures time since the last serialization for each recipient. The 1 Hz native actor scan applies to both settings.
+The game thread publishes the property frame after comparing values. Each tier detaches pending values in FIFO order, and producers signal the send worker at the end of a batch. The default `tsrep.MaxTsPendingTickRate=0.1` allows a property pass every 100 ms. Set it to `0` to allow a pass each published frame. The property frequency limiter separately tracks time since the last serialization for each recipient. Both settings keep the native actor scan at 1 Hz.
 
-Within one worker pass, clients with the same filtered change mask can reuse the encoded bytes for small updates. Each recipient keeps independent relevancy, ownership, frequency, reliability and queue state. When the local process owns the public router port, it submits the outgoing batch before checking its loopback socket. That lets the router validate and forward a packet in the same tick.
+Dedicated RPC workers can handle published calls every frame regardless of the property interval. Between native scans the RPC worker can start during property comparison. On scan frames the driver finishes actor registration and channel synchronization first. A single combined worker retains the shared interval. Client receive workers wait for socket readability, with a timed fallback for maintenance. Gameplay callbacks still run on the game thread.
+
+Within a worker pass, clients with the same filtered change mask can reuse the encoded bytes for small updates. Each recipient keeps independent relevancy, ownership, frequency, reliability and queue state. Small property records enter the send queue in batches of up to 32 per recipient, with each record charged against the existing limits.
+
+When the same process owns the registered router and dedicated server, ordinary gameplay messages can bypass the internal loopback UDP hop. Client traffic still uses UDP. The in-process path validates the registration and route, limits the inbound queue to 1,024 records, and counts overflow as a forwarding failure. The router shares its global and per-client byte budgets across all wakeups in a 10 ms window. Remote routes retain UDP forwarding.
 
 Live clients advertise optional LZ4 support during connection setup. The server uses the engine's bundled codec for full packets of at least 160 payload bytes when the encoded form saves at least 16 bytes including the compression header. Replays, divided packets and clients without that capability use the original format. Each packet decodes independently. Set `tsrep.PacketCompression=0` on the server to disable encoding. Changing this setting requires no change to the receiver.
 
@@ -104,13 +108,13 @@ The runtime test uses `UnrealEditor.exe -server` and `-game` with the null rende
 
 ## Compare stock Unreal replication with the plugin
 
-See the [optimized 20-client comparison](Tests/Results/UE58-Win64-Optimized.md) for before-and-after results, worker CPU costs and compression measurements. The [previous 20-client run](Tests/Results/UE58-Win64-20Clients.md) used the same 1 Hz native pass. The [earlier five-client run](Tests/Results/UE58-Win64.md) ran the native actor pass every server frame in both modes.
+See the [20-client performance and FPS report](Tests/Results/UE58-Win64-Performance.md) for server CPU, game frame rates, RPC latency and delivery. The [previous optimization](Tests/Results/UE58-Win64-Optimized.md) includes the compression comparison. The [original 20-client run](Tests/Results/UE58-Win64-20Clients.md) used the same 1 Hz native pass. The [earlier five-client run](Tests/Results/UE58-Win64.md) ran the native actor pass every server frame in both modes.
 
 Build a fresh Win64 test host with the sources from this revision. The benchmark uses the same headless Development Editor binary and map for every run. Each load must have at least one actor per client.
 
 ```powershell
 .\Tests\Run.ps1 -Stage Build -EngineRoot D:\UE_5.8 -ProjectDir C:\Temp\RmtBench
-.\Tests\Benchmark.ps1 -ProjectDir C:\Temp\RmtBench -ClientCount 20 -Modes WorkersTick,Native,Workers -Pairs 2 -Loads '20,100,300' -Hz 10 -Seconds 10
+.\Tests\Benchmark.ps1 -ProjectDir C:\Temp\RmtBench -ClientCount 20 -Modes WorkersTick,Native,Workers -Pairs 3 -Loads '20,100,300' -Hz 10 -Seconds 10
 $Results = Get-ChildItem C:\Temp\RmtBench\Saved\Benchmarks -Directory | Sort-Object Name -Descending | Select-Object -First 1
 python .\Tests\SummarizeBenchmark.py $Results.FullName
 ```
@@ -118,10 +122,12 @@ python .\Tests\SummarizeBenchmark.py $Results.FullName
 | Mode | Actor properties and reliable RPCs | Server scheduling |
 | --- | --- | --- |
 | Native | Stock `UIpNetDriver`, `DOREPLIFETIME` and Unreal RPCs, Iris off | 30 Hz server |
-| Workers | RepMultiThreads macros, eight workers | 1 Hz native actor pass, default 100 ms pending interval |
+| Workers | RepMultiThreads macros, eight workers | 1 Hz native actor pass, default 100 ms property interval, RPCs each published frame |
 | WorkersTick | Same plugin and macros | 1 Hz native actor pass, `tsrep.MaxTsPendingTickRate=0` permits worker processing each server tick |
 
-The pending interval override applies only to the selected benchmark processes. The benchmark verifies the driver and worker count, records native actor passes using Unreal's replication frame counter during each flush, and cross-checks the plugin driver's own count. The stock IP driver must make one pass per server frame. The worker driver must average 0.8–1.2 native passes/s in a ten-second measurement. The benchmark disables plugin profiling, caps clients at 60 FPS, and records actual server FPS, per-connection network speed, and background CPU activity.
+The pending interval override applies only to the selected benchmark processes. The benchmark verifies the driver and worker count, records native actor passes using Unreal's replication frame counter during each flush, and cross-checks the plugin driver's own count. The stock IP driver must make one pass per server frame. The worker driver must average 0.8–1.2 native passes/s in a ten-second measurement. The benchmark disables plugin profiling and records network speed and background CPU activity.
+
+The server targets 30 FPS and the clients target 60 FPS. Both run with `-nullrhi`, so FPS measures game-world ticks with rendering disabled. Each client records world tick end times and counts frames in the exact server measurement window using the shared Windows clock. The report includes server FPS, mean client FPS, and the slowest client's phase average. The minimum is taken over whole phase averages, so it does not measure individual frame hitches.
 
 For a separate check of how the property frequency limiter affects intermediate updates, run the same benchmark with `-Modes Workers -DisableFrequencyLimit`. This leaves the pending interval at 100 ms and applies `tsrep.IsReplicationFrequencyLimitationEnabled=0` to the benchmark processes.
 

@@ -383,6 +383,35 @@ namespace TsRepClientFlowControl
             Bytes += Size;
             return true;
         }
+        // A producer stages a bounded run for ONE peer on its stack. Test
+        // admission for each record before constructing its owning payload.
+        // The caller handles a partial admission like any other overflow.
+        template <typename SizeAt, typename Factory>
+        size_t TryPushBatch(uint64_t Peer, size_t Count, double Now, const FQueueLimits& Limits,
+                            SizeAt GetSize, Factory Make)
+        {
+            std::lock_guard<std::mutex> Lock(Mutex);
+            if (Closed || !Count) return 0;
+            auto Found = Peers.find(Peer);
+            FPeer* Queue = Found == Peers.end() ? nullptr : &Found->second;
+            size_t Accepted = 0;
+            for (; Accepted < Count; ++Accepted)
+            {
+                const uint64_t Size = GetSize(Accepted);
+                if (!CanAdmit(Items, Bytes, Size, Limits.TotalItems, Limits.TotalBytes) ||
+                    !CanAdmit(Queue ? Queue->Count() : 0, Queue ? Queue->Bytes : 0,
+                              Size, Limits.PeerItems, Limits.PeerBytes)) break;
+                std::unique_ptr<T> Data(Make(Accepted));
+                if (!Data) break;
+                if (!Queue) Queue = &Peers[Peer];
+                if (!Queue->Count()) Active.push_back(Peer);
+                Queue->Append({std::move(Data), Size, Now});
+                Queue->Bytes += Size;
+                ++Items;
+                Bytes += Size;
+            }
+            return Accepted;
+        }
         // Expiry is reported rather than silently discarded: the caller retires the exact
         // endpoint when essential unsent state has aged out, instead of continuing with a hole.
         struct FDelivery { T* Data; double Added; };

@@ -56,6 +56,7 @@ $Processors = Get-CimInstance -ClassName Win32_Processor
     Modes = $Order
     Pairs = $Pairs
     Clients = $ClientCount
+    ClientFPS = $true
     WorkerNativeHz = 1
     Seconds = $Seconds
     Loads = $LoadList
