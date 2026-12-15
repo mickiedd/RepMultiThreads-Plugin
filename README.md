@@ -2,7 +2,7 @@
 
 **English** · [简体中文](#简体中文)
 
-[Setup guide](Docs/GettingStarted.md) · [Package tests](Tests/Results/Fab-Preflight.md) · [Five-client test replay](Fab/Media/RepMultiThreads-Demo.mp4) · [Support](https://github.com/mickiedd/RepMultiThreads-Plugin/issues)
+[Setup guide](Docs/GettingStarted.md) · [Example downloads](Fab/README.md#download-the-multiplayer-example) · [Package tests](Tests/Results/Fab-Preflight.md) · [Five-client test replay](Fab/Media/RepMultiThreads-Demo.mp4) · [Support](https://github.com/mickiedd/RepMultiThreads-Plugin/issues)
 
 RepMultiThreads is a source plugin for native C++ replication over IP. Unreal's actor channels handle actor creation and NetGUIDs. The plugin sends registered properties and RPCs over a separate UDP transport. With default settings the dedicated server uses eight replication workers, plus the router. Each client runs a receive worker. Property assignment, notification functions and RPC implementations run on the game thread.
 
@@ -211,9 +211,9 @@ Measurement code lives in [RmtBenchmark.cpp](Tests/Host/Source/RmtHost/RmtBenchm
 
 ## 简体中文
 
-[接入指南](Docs/GettingStarted.md#简体中文) · [五客户端测试回放](Fab/Media/RepMultiThreads-Demo.mp4) · [问题反馈](https://github.com/mickiedd/RepMultiThreads-Plugin/issues)
+[接入指南](Docs/GettingStarted.md#简体中文) · [多人示例项目下载](Fab/README.md#download-the-multiplayer-example) · [五客户端测试回放](Fab/Media/RepMultiThreads-Demo.mp4) · [问题反馈](https://github.com/mickiedd/RepMultiThreads-Plugin/issues)
 
-[English](#repmultithreads-for-unreal-engine-58) · **简体中文**
+[English](#repmultithreads-for-unreal-engine-58-and-59) · **简体中文**
 
 [安装包验证结果](Tests/Results/Fab-Preflight.md) · [发布准备](Fab/README.md)
 

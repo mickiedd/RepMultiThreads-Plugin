@@ -2,6 +2,23 @@
 
 [Package test results](../Tests/Results/Fab-Preflight.md) · [Listing text](Listing.md) · [Thumbnail](Media/Thumbnail.png) · [Worker diagram](Media/Architecture.png) · [Benchmark](Media/Benchmark.png) · [Test replay](Media/RepMultiThreads-Demo.mp4)
 
+## Download the multiplayer example
+
+Choose the version that matches the installed RepMultiThreads plugin. Each ZIP contains only the RmtHost project and its instructions. Extract it into a new directory. For a source installation, follow the [setup guide](../Docs/GettingStarted.md) using RmtHost as the project. It already has the module dependency and driver settings. Follow `RmtHost/README.md` to build the example and run two clients against one dedicated server.
+
+| Tested engine | Example | SHA-256 |
+| --- | --- | --- |
+| UE 5.8.4 | [RmtHost for 5.8](Examples/RmtHost-2.0-UE5.8.zip) | `4ca9e801453846069cc5cb819c1780b2eed1414b4ec7250c3e4e32cce682da8f` |
+| UE 5.9.0 | [RmtHost for 5.9](Examples/RmtHost-2.0-UE5.9.zip) | `7ef931e26613e80566d304a15aac4b7233496c59408c8472236eb2036330d11a` |
+
+The example has no Fab product ID. To rebuild just the examples in a staging folder, run the commands below. Check the output against the matching plugin build before updating the downloads, hashes and listing links.
+
+```powershell
+foreach ($Version in '5.8', '5.9') {
+    .\Tools\Package-Fab.ps1 -EngineVersion $Version -ExampleOnly -OutputDir .\Saved\Fab\Examples
+}
+```
+
 ## Build a candidate
 
 From the repository root on a Windows machine with Unreal C++ prerequisites, run the following in PowerShell. Use a separate output directory for each engine version.
@@ -45,8 +62,9 @@ This builds Development Editor and Game without precompiled headers using an ext
 
 ## Prepare the listing
 
+- Keep the Fab fields in English. The [setup guide](../Docs/GettingStarted.md) includes both English and Simplified Chinese. Run `node Tools/Export-FabDraft.cjs` from the repository root to refresh the copyable fields, links and media in `Saved/Fab/Review/Fab-Draft.html` from [Listing.md](Listing.md). This local preview does not access the publisher account.
 - Review the [current technical requirements](https://www.fab.com/o/technical-requirements) and [publisher setup](https://dev.epicgames.com/documentation/fab/publisher-get-started-in-fab). Confirm publisher verification, distribution rights, support details, pricing and license choices. The repository includes preserved legacy notices and uses Unreal's bundled dependencies. Check for any additional third-party material before each upload.
-- Create a Code Plugin draft. Take the product ID from the publisher portal. Copy the proposed text from [Listing.md](Listing.md), complete the required fields and add the example download link for each version. Include only engine versions tested against the final source. New listings must include the latest engine version.
+- Create a Code Plugin draft in [Fab Listings](https://www.fab.com/portal/listings). Copy the product ID from that specific draft. Fill out the listing and check the example downloads in Technical Information. Include only engine versions tested against the final source. New listings must include the latest engine version.
 - Mark the use of generative AI accurately. AI assistance was used for development, documentation and promotional materials. The video visualizes a recorded five-client test. Its order follows the logs and its timing is illustrative. The benchmark graphic reports a specific headless UE 5.8.4 run.
 - Run the following in place of the preflight step for each version. Paste the real product ID when prompted. Check the generated `FabURL` against the draft. The script checks GUID syntax locally and cannot confirm that a product belongs to the publisher.
 
@@ -57,7 +75,7 @@ $Plugin = ($Files | Where-Object { (Split-Path $_.Archive -Leaf) -like 'RepMulti
 .\Tools\Test-FabBuild.ps1 -EngineRoot $Root -Archive $Plugin
 ```
 
-Upload each verified **source ZIP** to its own accessible project file link. Host each **example ZIP** separately. Check access to the documentation, support and example links without signing in. Keep preflight archives, Unreal build products and internal logs out of the submission. Review [Fab's listing workflow](https://dev.epicgames.com/documentation/en-us/fab/publishing-assets-for-sale-or-free-download-in-fab) before submitting.
+Add a separate **plugin source ZIP** for each supported engine version under Unreal Engine in the listing. Use the **example ZIPs** only for the download links in Technical Information. Check access to the documentation, support and example links without signing in. Keep preflight archives, Unreal build products and internal logs out of the submission. Review [Fab's listing workflow](https://dev.epicgames.com/documentation/en-us/fab/publishing-assets-for-sale-or-free-download-in-fab) before submitting.
 
 ## Rebuild the media
 

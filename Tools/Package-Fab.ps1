@@ -5,18 +5,22 @@
 Creates and verifies the plugin source ZIP and a separate RmtHost example ZIP.
 .DESCRIPTION
 Use -Preflight to inspect candidate archives without a Fab product ID.
+Use -ExampleOnly to create the final RmtHost ZIP independently of a plugin submission.
 For submission pass -FabProductId with the actual product GUID assigned by Fab.
 This offline check validates the ID format. Verify the listing in the publisher portal.
 No project builds, source edits, uploads or registry lookups are performed.
 .EXAMPLE
 .\Tools\Package-Fab.ps1 -EngineVersion 5.8 -OutputDir .\Saved\Fab -Preflight
+.EXAMPLE
+.\Tools\Package-Fab.ps1 -EngineVersion 5.9 -OutputDir .\Saved\Fab -ExampleOnly
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Package')]
 param(
     [ValidateSet('5.8', '5.9')] [string] $EngineVersion = '5.8',
     [string] $OutputDir = (Join-Path $PSScriptRoot '..\Saved\Fab'),
-    [string] $FabProductId,
-    [switch] $Preflight
+    [Parameter(ParameterSetName = 'Package')] [string] $FabProductId,
+    [Parameter(ParameterSetName = 'Package')] [switch] $Preflight,
+    [Parameter(ParameterSetName = 'Example')] [switch] $ExampleOnly
 )
 
 Set-StrictMode -Version Latest
@@ -36,7 +40,7 @@ if ($PSBoundParameters.ContainsKey('FabProductId')) {
         throw 'Supply the Fab product GUID as 32 hexadecimal digits with or without standard hyphens.'
     }
     $FabUrl = "com.epicgames.launcher://ue/Fab/product/$FabProductId"
-} elseif (!$Preflight) {
+} elseif (!$Preflight -and !$ExampleOnly) {
     throw 'Submission requires -FabProductId with the actual GUID assigned by Fab. Use -Preflight to inspect candidate ZIPs.'
 }
 
@@ -201,10 +205,11 @@ if (!$Plugin.ContainsKey('Config/FilterPlugin.ini') -or
 $Instructions = Read-RmtPackageText (Join-Path $PSScriptRoot 'FabExample.md')
 $Project.Add('README.md', $Utf8.GetBytes($Instructions.Replace('@UE@', $EngineVersion).Replace('@STATUS@', $Status)))
 
-$Archives = [ordered]@{
-    "RepMultiThreads-$Suffix.zip" = New-RmtPackageZip 'RepMultiThreads' $Plugin
-    "RmtHost-$Suffix.zip" = New-RmtPackageZip 'RmtHost' $Project
+$Archives = [ordered]@{}
+if (!$ExampleOnly) {
+    $Archives["RepMultiThreads-$Suffix.zip"] = New-RmtPackageZip 'RepMultiThreads' $Plugin
 }
+$Archives["RmtHost-$Suffix.zip"] = New-RmtPackageZip 'RmtHost' $Project
 $null = [IO.Directory]::CreateDirectory($OutputDir)
 Assert-RmtRegularPath (Get-Item -LiteralPath $OutputDir -Force)
 foreach ($Archive in $Archives.GetEnumerator()) {
