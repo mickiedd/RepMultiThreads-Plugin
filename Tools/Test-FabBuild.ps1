@@ -70,7 +70,8 @@ foreach ($Item in @(
     'Binaries\Win64\UnrealEditor-RepMultiThreads.dll',
     'Binaries\Win64\UnrealEditor-RepMultiThreadsEditor.dll',
     'Source\RepMultiThreads\RepMultiThreads.Build.cs',
-    'Source\RepMultiThreadsEditor\RepMultiThreadsEditor.Build.cs'
+    'Source\RepMultiThreadsEditor\RepMultiThreadsEditor.Build.cs',
+    'Source\RepMultiThreadsEditor\Public\RepMultiThreadsEditorModule.h'
 )) {
     if (!(Test-Path -LiteralPath (Join-Path $OutputDir $Item) -PathType Leaf)) { throw "Missing $Item in built plugin" }
 }

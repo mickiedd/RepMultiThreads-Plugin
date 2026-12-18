@@ -149,6 +149,12 @@ foreach ($Module in $Descriptor.Modules) {
     if (!$Plugin.ContainsKey("Source/$($Module.Name)/$($Module.Name).Build.cs")) {
         throw "Missing build rules for $($Module.Name)"
     }
+    foreach ($Folder in 'Public', 'Private') {
+        $Prefix = "Source/$($Module.Name)/$Folder/"
+        if (!($Plugin.Keys | Where-Object { $_.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase) })) {
+            throw "Missing $Folder/ folder in module $($Module.Name)"
+        }
+    }
     if ($Module.PlatformAllowList -notcontains 'Win64') { throw "Missing Win64 allow list on $($Module.Name)" }
 }
 if (!$Plugin.ContainsKey('Resources/Icon128.png')) { throw 'Resources/Icon128.png is missing.' }

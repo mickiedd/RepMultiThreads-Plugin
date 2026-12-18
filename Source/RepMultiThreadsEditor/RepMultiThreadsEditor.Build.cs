@@ -7,9 +7,10 @@ public class RepMultiThreadsEditor : ModuleRules
     public RepMultiThreadsEditor(ReadOnlyTargetRules Target) : base(Target)
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+        PublicDependencyModuleNames.AddRange(new[] { "Core" });
         PrivateDependencyModuleNames.AddRange(new[]
         {
-            "Core", "CoreUObject", "Engine", "AssetRegistry", "Slate", "SlateCore",
+            "CoreUObject", "Engine", "AssetRegistry", "Slate", "SlateCore",
             "ToolMenus", "RepMultiThreads"
         });
     }

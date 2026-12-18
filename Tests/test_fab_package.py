@@ -55,8 +55,15 @@ class FabPackageTests(unittest.TestCase):
                     modules = {m["Name"]: m for m in descriptor["Modules"]}
                     self.assertEqual(modules[PLUGIN]["Type"], "Runtime")
                     self.assertEqual(modules[PLUGIN + "Editor"]["Type"], "Editor")
-                    for module in modules.values():
+                    for name, module in modules.items():
                         self.assertEqual(module["PlatformAllowList"], ["Win64"])
+                        self.assertIn(f"{PLUGIN}/Source/{name}/{name}.Build.cs", names)
+                        for folder in ("Public", "Private"):
+                            prefix = f"{PLUGIN}/Source/{name}/{folder}/"
+                            self.assertTrue(
+                                any(entry.startswith(prefix) for entry in names),
+                                f"Missing {prefix}",
+                            )
                     self.assertIn(f"{PLUGIN}/Docs/GettingStarted.md", names)
                     self.assertIn(b"/Docs/...", z.read(f"{PLUGIN}/Config/FilterPlugin.ini"))
                     png = z.read(f"{PLUGIN}/Resources/Icon128.png")
