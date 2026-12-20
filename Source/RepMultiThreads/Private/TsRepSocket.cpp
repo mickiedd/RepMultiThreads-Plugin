@@ -5,7 +5,7 @@
 #include "SocketSubsystem.h"
 #include "Sockets.h"
 #include "HAL/IConsoleManager.h"
-#if PLATFORM_WINDOWS || PLATFORM_LINUX
+#if PLATFORM_WINDOWS || PLATFORM_LINUX || PLATFORM_MAC
 #include "BSDSockets/SocketsBSD.h"
 #endif
 
@@ -33,7 +33,7 @@ FSocket* CreateBoundImpl(const FName& Protocol, const int32 Port, const bool bDu
 			// UE 的 ESocketErrors 是枚举序号，并非 WSA 错误码；原生错误必须在清理前读取。
 #if PLATFORM_WINDOWS
 			const int32 NativeError = WSAGetLastError();
-#elif PLATFORM_LINUX
+#elif PLATFORM_LINUX || PLATFORM_MAC
 			const int32 NativeError = errno;
 #else
 			const int32 NativeError = Subsystem ? static_cast<int32>(Subsystem->GetLastErrorCode()) : 0;
@@ -87,7 +87,7 @@ FSocket* CreateBoundImpl(const FName& Protocol, const int32 Port, const bool bDu
 			if (Hooks->bFailIPv6Option) return Fail(TEXT("injected IPV6_V6ONLY failure"), Socket);
 		}
 #endif
-#if PLATFORM_WINDOWS || PLATFORM_LINUX
+#if PLATFORM_WINDOWS || PLATFORM_LINUX || PLATFORM_MAC
 		// The platform subsystem on these targets owns FSocketBSD objects.
 		// UE 5.8 exposes only a destructive ReleaseNativeSocket() on FSocket.
 		const int OnlyV6 = bDualStack ? 0 : 1;
@@ -140,6 +140,27 @@ FSocket* CreateBoundImpl(const FName& Protocol, const int32 Port, const bool bDu
 	}
 #endif
 	// No SO_REUSEADDR/SO_REUSEPORT: bind is the cross-process Lord election.
+#if PLATFORM_MAC
+	// Darwin permits IPv4 and dual-stack wildcard binds on the same UDP port.
+	// Probe fixed ports first. After the dual-stack bind our own socket blocks the probe.
+	if (bDualStack && Port != 0)
+	{
+		const int Probe = socket(AF_INET, SOCK_DGRAM, 0);
+		if (Probe < 0) return Fail(TEXT("IPv4 ownership probe creation failed"), Socket);
+		sockaddr_in Address{};
+		Address.sin_len = sizeof(Address);
+		Address.sin_family = AF_INET;
+		Address.sin_port = htons(Port);
+		const int Result = bind(Probe, reinterpret_cast<const sockaddr*>(&Address), sizeof(Address));
+		const int BindError = errno;
+		close(Probe);
+		if (Result != 0)
+		{
+			errno = BindError;
+			return Fail(TEXT("Bind failed (IPv4 ownership probe)"), Socket);
+		}
+	}
+#endif
 	if (!Socket->Bind(*Bind)) return Fail(TEXT("Bind failed"), Socket);
 	return Socket;
 }

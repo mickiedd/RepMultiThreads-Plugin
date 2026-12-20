@@ -138,6 +138,23 @@ bool FTsRepNumberType_NegativeInt16::RunTest(const FString&)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FTsRepNumberType_NegativeBoundaries,
+	"RepMultiThreads.NumberType.NegativeBoundaries",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)
+bool FTsRepNumberType_NegativeBoundaries::RunTest(const FString&)
+{
+	for (int32 Value : { -128, -129, -32768, -32769, MIN_int32 })
+	{
+		FTsRepNumberData D = MakeInput(Value);
+		const int32 Size = GetNumberTypeActualSize(D);
+		const FString Label = FString::FromInt(Value);
+		TestEqual(*Label, D.Type, Value >= -128 ? Tn_Int8 : Value >= -32768 ? Tn_Int16 : Tn_Int32);
+		TestEqual(*Label, Size, ExpectedSize(Value >= -128 ? 1 : Value >= -32768 ? 2 : 4));
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FTsRepNumberType_LargeNegativeInt,
 	"RepMultiThreads.NumberType.LargeNegativeInt",
 	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::ProductFilter)

@@ -7,7 +7,9 @@ public class RepMultiThreads : ModuleRules
 {
     public RepMultiThreads(ReadOnlyTargetRules Target) : base(Target)
     {
-        PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+        // Avoid mapping a shared editor PCH into every MSVC process during Fab builds.
+        PCHUsage = Target.Platform == UnrealTargetPlatform.Win64
+            ? PCHUsageMode.NoPCHs : PCHUsageMode.UseExplicitOrSharedPCHs;
         PublicDependencyModuleNames.AddRange(new[]
         {
             "Core", "CoreUObject", "Engine", "NetCore", "Sockets", "Networking", "OnlineSubsystemUtils"
@@ -15,7 +17,8 @@ public class RepMultiThreads : ModuleRules
         PrivateDependencyModuleNames.AddRange(new[] { "PacketHandler", "EngineSettings" });
 
         // FSocket lacks portable options for IPv6-only mode and exclusive binding.
-        if (Target.Platform == UnrealTargetPlatform.Win64 || Target.Platform == UnrealTargetPlatform.Linux)
+        if (Target.Platform == UnrealTargetPlatform.Win64 ||
+            Target.Platform == UnrealTargetPlatform.Linux || Target.Platform == UnrealTargetPlatform.Mac)
         {
             PrivateIncludePaths.Add(Path.Combine(EngineDirectory, "Source/Runtime/Sockets/Private"));
         }

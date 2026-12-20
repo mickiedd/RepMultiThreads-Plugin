@@ -6,7 +6,9 @@ public class RepMultiThreadsEditor : ModuleRules
 {
     public RepMultiThreadsEditor(ReadOnlyTargetRules Target) : base(Target)
     {
-        PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
+        // Avoid mapping a shared editor PCH into every MSVC process during Fab builds.
+        PCHUsage = Target.Platform == UnrealTargetPlatform.Win64
+            ? PCHUsageMode.NoPCHs : PCHUsageMode.UseExplicitOrSharedPCHs;
         PublicDependencyModuleNames.AddRange(new[] { "Core" });
         PrivateDependencyModuleNames.AddRange(new[]
         {

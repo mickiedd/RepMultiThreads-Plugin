@@ -3,7 +3,7 @@
 #include "TsRepEndpoint.h"
 #include "Interfaces/IPv4/IPv4Address.h"
 #include "SocketSubsystem.h"
-#if PLATFORM_WINDOWS || PLATFORM_LINUX
+#if PLATFORM_WINDOWS || PLATFORM_LINUX || PLATFORM_MAC
 #include "BSDSockets/IPAddressBSD.h"
 #endif
 
@@ -31,7 +31,7 @@ bool FTsRepEndpointKey::FromInternetAddr(const FInternetAddr& InAddress, FTsRepE
 	OutKey.Family = Raw.Num() == 4 ? 4 : 6;
 	for (int32 Index = 0; Index < Raw.Num(); ++Index) OutKey.Address[Index] = Raw[Index];
 	OutKey.Port = static_cast<uint16>(InAddress.GetPort());
-#if PLATFORM_WINDOWS || PLATFORM_LINUX
+#if PLATFORM_WINDOWS || PLATFORM_LINUX || PLATFORM_MAC
 	// Only platform BSD IP addresses cross this boundary. UE 5.8 ToString strips scope,
 	// and GetScopeId/SetScopeId byte-swap sockaddr's host-order interface index.
 	if (OutKey.IsIPv6())
@@ -82,7 +82,7 @@ bool FTsRepEndpointKey::Parse(const FString& Text, const int32 InPort, FTsRepEnd
 	// would be rejected as invalid rather than parsed.
 	const FName Protocol = Host.Contains(TEXT(":")) ? FNetworkProtocolTypes::IPv6 : FNetworkProtocolTypes::IPv4;
 	TSharedRef<FInternetAddr> InternetAddress = Subsystem->CreateInternetAddr(Protocol);
-#if PLATFORM_WINDOWS || PLATFORM_LINUX
+#if PLATFORM_WINDOWS || PLATFORM_LINUX || PLATFORM_MAC
 	// inet_pton accepts numeric addresses only and never resolves DNS or accepts a port.
 	TArray<uint8> Bytes;
 	Bytes.SetNumZeroed(Protocol == FNetworkProtocolTypes::IPv6 ? 16 : 4);
@@ -208,7 +208,7 @@ TSharedPtr<FInternetAddr> FTsRepEndpointKey::ToInternetAddr(ISocketSubsystem* Su
 	}
 	InternetAddress->SetRawIp(Raw);
 	InternetAddress->SetPort(Port);
-#if PLATFORM_WINDOWS || PLATFORM_LINUX
+#if PLATFORM_WINDOWS || PLATFORM_LINUX || PLATFORM_MAC
 	if (IsIPv6())
 	{
 		reinterpret_cast<sockaddr_in6*>(static_cast<FInternetAddrBSD*>(&InternetAddress.Get())->GetRawAddr())->sin6_scope_id = ScopeId;

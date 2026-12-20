@@ -1329,6 +1329,9 @@ T* FTsRepPropertyInfo::GetValuePtr()
 	return static_cast<T*>(Data);
 }
 
+// Other translation units access string storage even when local calls are inlined.
+template FString* FTsRepPropertyInfo::GetValuePtr<FString>();
+
 template<class T>
 FTsRepPropertyInfo* FTsRepArchive::PushT(const FString& Key, const T& Value)
 {
@@ -1484,35 +1487,24 @@ int32 GetNumberTypeActualSize(FTsRepNumberData& OutNumberData)
 		}
 	}
 
-	// --- Negative whole-number that fits int8/int16/int32: shrink from 8 bytes when possible. ---
-	if (ValueDouble < 0.0)
+	// Range-check before converting. Out-of-range floating-to-integer casts are undefined.
+	if (ValueDouble < 0.0 && ValueDouble >= MIN_int32)
 	{
-// [-128, -1] -> Tn_Int8: one-byte payload, two bytes total.
-		const int8 ValueInt8 = static_cast<int8>(ValueDouble);
-		if (static_cast<double>(ValueInt8) == ValueDouble)
+		const int32 Value = static_cast<int32>(ValueDouble);
+		if (static_cast<double>(Value) == ValueDouble)
 		{
-			OutNumberData.Type = Tn_Int8;
-			ActualValueSize = sizeof(int8);
-			const uint16 TotalDataSize = sizeof(ETsRepNumberDataType) + ActualValueSize;
-			return TotalDataSize;
-		}
-
-		const int16 ValueInt16 = static_cast<int16>(ValueDouble);
-		if (static_cast<double>(ValueInt16) == ValueDouble)
-		{
-			OutNumberData.Type = Tn_Int16;
-			ActualValueSize = sizeof(int16);
-			const uint16 TotalDataSize = sizeof(ETsRepNumberDataType) + ActualValueSize;
-			return TotalDataSize;
-		}
-
-		const int32 ValueInt32 = static_cast<int32>(ValueDouble);
-		if (static_cast<double>(ValueInt32) == ValueDouble)
-		{
+			if (Value >= MIN_int8)
+			{
+				OutNumberData.Type = Tn_Int8;
+				return sizeof(ETsRepNumberDataType) + sizeof(int8);
+			}
+			if (Value >= MIN_int16)
+			{
+				OutNumberData.Type = Tn_Int16;
+				return sizeof(ETsRepNumberDataType) + sizeof(int16);
+			}
 			OutNumberData.Type = Tn_Int32;
-			ActualValueSize = sizeof(int32);
-			const uint16 TotalDataSize = sizeof(ETsRepNumberDataType) + ActualValueSize;
-			return TotalDataSize;
+			return sizeof(ETsRepNumberDataType) + sizeof(int32);
 		}
 	}
 

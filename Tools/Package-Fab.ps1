@@ -95,7 +95,10 @@ function New-RmtPackageZip([string] $Root, $Files) {
                 }
                 $Entry = $Zip.CreateEntry($Path, [IO.Compression.CompressionLevel]::Optimal)
                 $Entry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
-                $Entry.ExternalAttributes = if ($Name.EndsWith('/')) { 16 } else { 0 }
+                # Unix ZIP readers use the high word for the file type and permissions.
+                $Entry.ExternalAttributes = if ([IO.Path]::DirectorySeparatorChar -eq '/') {
+                    if ($Name.EndsWith('/')) { 0x41ED0010 } else { 0x81A40000 }
+                } elseif ($Name.EndsWith('/')) { 16 } else { 0 }
                 $Stream = $Entry.Open()
                 try { $Stream.Write($Files[$Name], 0, $Files[$Name].Length) }
                 finally { $Stream.Dispose() }
@@ -111,7 +114,7 @@ function New-RmtPackageZip([string] $Root, $Files) {
             for ($i = 0; $i -lt $Names.Count; ++$i) {
                 $Name = $Names[$i]
                 $Entry = $Zip.Entries[$i]
-                if ($Entry.FullName -cne "$Root/$Name" -or $Entry.ExternalAttributes -notin 0,16) {
+                if ($Entry.FullName -cne "$Root/$Name" -or $Entry.ExternalAttributes -notin 0,16,0x81A40000,0x41ED0010) {
                     throw "Unexpected archive entry: $($Entry.FullName)"
                 }
                 $Copy = [IO.MemoryStream]::new()

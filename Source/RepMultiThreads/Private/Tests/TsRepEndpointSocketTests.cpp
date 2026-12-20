@@ -8,7 +8,7 @@
 #include "Sockets.h"
 #include "HAL/PlatformMisc.h"
 
-#if WITH_DEV_AUTOMATION_TESTS && (PLATFORM_WINDOWS || PLATFORM_LINUX)
+#if WITH_DEV_AUTOMATION_TESTS && (PLATFORM_WINDOWS || PLATFORM_LINUX || PLATFORM_MAC)
 #include "BSDSockets/IPAddressBSD.h"
 #include "BSDSockets/SocketsBSD.h"
 

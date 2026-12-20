@@ -101,7 +101,7 @@ struct FBlueprintVariableRepData;
         virtual void SetDebugStr(const FString& InStr) override { SavedDebugStr = InStr; }\
         virtual FString GetDebugStr() override { return SavedDebugStr; }\
 		virtual uint64 GetReplayNetGUID() override { return (uint64)ReplayNetGUID; }\
-		virtual void SetReplayNetGUID(const FNetworkGUID& InNetGUID) override { int64 CachedReplayNetGUID = ReplayNetGUID;ReplayNetGUID = (uint64)ReplayNetGUID == InNetGUID.ObjectId ? -(int64)InNetGUID.ObjectId : InNetGUID.ObjectId; if (CachedReplayNetGUID != ReplayNetGUID) { MARK_PROPERTY_DIRTY_FROM_NAME(ThisClass, ReplayNetGUID, this);  } }\
+		virtual void SetReplayNetGUID(const FNetworkGUID& InNetGUID) override;\
         static void IterateObjects(TArray<ITsRepExecObject*>& OutObjs);\
 		virtual void TickCompare() override;\
 		virtual TArray<FBlueprintVariableRepData>& GetBPReps() override { return BPReps; }\
@@ -125,6 +125,13 @@ struct FBlueprintVariableRepData;
 	{\
         if (IsInGameThread()) UTsRepExecObject::ObjectsIteratorMethodPtr.Add(&ClassName::IterateObjects);\
 	}\
+	void ClassName::SetReplayNetGUID(const FNetworkGUID& InNetGUID) \
+	{ \
+		const int64 Previous = ReplayNetGUID; \
+		const int64 NewId = static_cast<int64>(InNetGUID.ObjectId); \
+		ReplayNetGUID = Previous == NewId ? -NewId : NewId; \
+		if (Previous != ReplayNetGUID) { MARK_PROPERTY_DIRTY_FROM_NAME(ThisClass, ReplayNetGUID, this); } \
+	} \
 	void ClassName::TickCompare() \
 	{ \
 		FTsRepBpUtils::DoTickCompare(this, BPReps); \
@@ -160,7 +167,7 @@ struct FBlueprintVariableRepData;
 		if (IsFromOtherWorld()) { return; } \
 		if (const auto OuterInterface = Cast<ITsRepExecObject>(GetOuter()); OuterInterface && OuterInterface->IsFromOtherWorld()) { return; } \
 		bool bAutonomous = false; \
-		AActor* Actor = Cast<AActor>(this); \
+		AActor* Actor = Cast<AActor>(static_cast<UObject*>(this)); \
 		if (!Actor) { Actor = Cast<AActor>(this->GetOuter()); } \
 		if (Actor) { bAutonomous = Actor->GetLocalRole() == ROLE_AutonomousProxy; } \
 		if (!GetTsRepArchive()->HasReceivedSomething(PropertyIndex) || GetTsRepArchive()->IsReliable(PropertyIndex, bAutonomous)) { \

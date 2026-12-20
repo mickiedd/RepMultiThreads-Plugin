@@ -1264,7 +1264,7 @@ FMissingPacketResult FMissingPacketDetector::CheckForMissingPackets(uint16 Curre
 					// correctness of anything else.
 					if (PendingMissingSlots.Num() >= GMissingRatePendingSlotCap)
 					{
-						for (auto It = PendingMissingSlots.CreateIterator(); It; ++It) { It.RemoveCurrent(); break; }
+						PendingMissingSlots.CreateIterator().RemoveCurrent();
 					}
 					PendingMissingSlots.Add(TsRepClientFlowControl::MissingPacketAt(RateHighWaterMark, SlotOffset));
 				}

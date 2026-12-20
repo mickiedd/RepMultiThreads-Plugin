@@ -159,6 +159,35 @@ function thumbnail() {
       text(0,852,'for dedicated servers',56,400,pale,-1.5)));
 }
 
+function propertyPreview() {
+  const source = fs.readFileSync(path.join(root, 'Tests/Host/Source/RmtHost/RmtGameMode.cpp'), 'utf8');
+  const fields = [
+    ['PUBLIC', 'Sequence', 'All relevant clients', '#74d6ff'],
+    ['PRIVATE', 'OwnerValue', 'Owner only', '#63ffcf'],
+    ['SIMULATED', 'ObserverValue', 'Observers only', '#ffcb89']
+  ];
+  const label = (x,y,value,size,color='#edf9ff',weight=400,mono=false) =>
+    `<text x="${x}" y="${y}" font-size="${size}" font-family="${mono?'Courier New':'Arial'}" font-weight="${weight}" fill="${color}">${value}</text>`;
+  let body = label(102,115,'RepMultiThreads',76,'#edf9ff',700) +
+    label(1290,99,'UNREAL ENGINE   /   C++   /   WIN64',29,'#63ffcf',700) +
+    label(102,267,'Choose who receives each property',88,'#edf9ff',700) +
+    label(106,365,'RmtHost   /   RmtGameMode.cpp   /   ARmtProbe::PostActorCreated()',34,'#b6c9df',400,true);
+  fields.forEach(([mode,field,audience,color],i)=>{
+    const code = `REGISTER_ASYNC_${mode}_PROPERTY(${field});`;
+    if (!source.split(/\r?\n/).some(line => line.trim() === code)) throw Error(code);
+    const y = 420 + 162*i;
+    body += `<rect x="104" y="${y}" width="1712" height="135" rx="14" fill="#112942"/>
+      <rect x="104" y="${y}" width="8" height="135" fill="${color}"/>` +
+      label(147,y+82,code,37,color,700,true) +
+      label(1315,y+82,audience,41,'#edf9ff',700);
+  });
+  body += label(105,992,'Dedicated server',42,'#edf9ff',700) +
+    label(518,992,'→   Worker threads   →   UDP   →   Client game thread',42,'#63ffcf',700);
+  const preview = `<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080">
+    <rect width="1920" height="1080" fill="#071426"/>${body}</svg>`;
+  fs.writeFileSync(path.join(root,'Fab/Media/Thumbnail.png'), new Resvg(preview).render().asPng());
+}
+
 function gallery(kicker,title) {
   return rect(0,0,1920,1080,paint('night'))+
     halo(1760,-55,830,640,'jade',.13)+halo(56,1040,1020,780,'azure',.085)+
@@ -264,7 +293,7 @@ function benchmark() {
 }
 if (require.main === module) {
   output('Icon128',icon,128,'Resources');
-  output('Thumbnail',thumbnail(),1920,'Fab/Media');
+  if (process.argv.length === 2 || process.argv.slice(2).includes('Thumbnail')) propertyPreview();
   output('Architecture',architecture(),1920,'Fab/Media');
   output('Benchmark',benchmark(),1920,'Fab/Media');
 }

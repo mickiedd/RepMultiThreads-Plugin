@@ -37,6 +37,8 @@ class FabPackageTests(unittest.TestCase):
             self.assertLessEqual(len(name), 170, name)
             self.assertNotRegex(name, r"\\|:|//|/\.\.?/|/(Binaries|Build|Saved|Intermediate|Plugins)/")
             self.assertNotIn(Path(name).suffix.lower(), {".dll", ".exe", ".pdb", ".msi", ".lib"})
+            if entry.create_system == 3:
+                self.assertEqual((entry.external_attr >> 16) & 0o777, 0o755 if entry.is_dir() else 0o644, name)
             self.assertFalse(entry.flag_bits & 1, name)
         return set(names)
 
@@ -68,11 +70,17 @@ class FabPackageTests(unittest.TestCase):
                     self.assertIn(b"/Docs/...", z.read(f"{PLUGIN}/Config/FilterPlugin.ini"))
                     png = z.read(f"{PLUGIN}/Resources/Icon128.png")
                     self.assertEqual(struct.unpack(">II", png[16:24]), (128, 128))
+                    nova = f"{PLUGIN}/Source/ThirdParty/NovaCore/"
+                    for filename in ("TsRepReliableRpcTracker.h", "TsRepReliableRpcReceiver.h",
+                                     "TsRepReliableRpcTracker.inl"):
+                        self.assertIn(b"Copyright Nova Core.", z.read(nova + filename))
                     for source in (ROOT / "Source").rglob("*"):
                         if source.is_file() and source.suffix in {".cpp", ".cs", ".h", ".inl"}:
                             data = z.read(f"{PLUGIN}/{source.relative_to(ROOT).as_posix()}")
                             self.assertIn(b"Copyright 2026 Mickie Zhou.", data[:100])
                             self.assertEqual(data, source.read_bytes(), source)
+                            if b"Copyright Nova Core." in data:
+                                self.assertEqual(source.parent, ROOT / "Source/ThirdParty/NovaCore")
                 with ZipFile(example) as z:
                     names = self.inspect_tree(z, "RmtHost")
                     project = json.loads(z.read("RmtHost/RmtHost.uproject"))

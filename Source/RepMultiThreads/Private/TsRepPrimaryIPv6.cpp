@@ -6,7 +6,7 @@
 #include "Misc/Parse.h"
 #include "SocketSubsystem.h"
 #include "Sockets.h"
-#if PLATFORM_WINDOWS || PLATFORM_LINUX
+#if PLATFORM_WINDOWS || PLATFORM_LINUX || PLATFORM_MAC
 #include "BSDSockets/IPAddressBSD.h"
 #endif
 
@@ -16,7 +16,7 @@ namespace
 {
 	uint32 ScopeId(const FInternetAddr& Address)
 	{
-#if PLATFORM_WINDOWS || PLATFORM_LINUX
+#if PLATFORM_WINDOWS || PLATFORM_LINUX || PLATFORM_MAC
 		if (Address.GetProtocolType() == FNetworkProtocolTypes::IPv6)
 		{
 			const auto* Native = static_cast<FInternetAddrBSD*>(const_cast<FInternetAddr*>(&Address))->GetRawAddr();
