@@ -51,6 +51,10 @@ class FabPackageTests(unittest.TestCase):
                 self.assertIn("PREFLIGHT", plugin.name)
                 with ZipFile(plugin) as z:
                     names = self.inspect_tree(z, PLUGIN)
+                    self.assertEqual({name.split("/")[1] for name in names},
+                                     {"Config", "Docs", "Resources", "Source", "RepMultiThreads.uplugin"})
+                    self.assertEqual(sum(name.endswith(".uplugin") for name in names), 1)
+                    self.assertFalse(any(name.endswith((".uproject", ".umap", ".uasset", ".py")) for name in names))
                     descriptor = json.loads(z.read(f"{PLUGIN}/{PLUGIN}.uplugin"))
                     self.assertEqual(descriptor["EngineVersion"], version + ".0")
                     self.assertEqual(descriptor["FabURL"], "")
@@ -83,6 +87,8 @@ class FabPackageTests(unittest.TestCase):
                                 self.assertEqual(source.parent, ROOT / "Source/ThirdParty/NovaCore")
                 with ZipFile(example) as z:
                     names = self.inspect_tree(z, "RmtHost")
+                    self.assertIn("RmtHost/Content/", names)
+                    self.assertEqual(sum(name.endswith(".uproject") for name in names), 1)
                     project = json.loads(z.read("RmtHost/RmtHost.uproject"))
                     self.assertEqual(project["EngineAssociation"], version)
                     self.assertIn({"Name": PLUGIN, "Enabled": True}, project["Plugins"])

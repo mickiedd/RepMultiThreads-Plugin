@@ -79,7 +79,7 @@ function Get-RmtPackageHash([byte[]] $Bytes) {
 }
 
 function New-RmtPackageZip([string] $Root, $Files) {
-    $Files.Add('Content/', [byte[]]@())
+    if ($Root -eq 'RmtHost') { $Files.Add('Content/', [byte[]]@()) }
     [string[]] $Names = $Files.Keys
     [Array]::Sort($Names, [StringComparer]::Ordinal)
     $Buffer = [IO.MemoryStream]::new()
